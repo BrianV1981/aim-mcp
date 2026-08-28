@@ -109,8 +109,14 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
+        
+        # Security: Enforce a strict limit to prevent massive payload OOMs
+        if not re.search(r'\blimit\b', query, re.IGNORECASE):
+            query = f"{query} LIMIT 100"
+            
         cursor.execute(query)
-        rows = cursor.fetchall()
+        # Add an additional safety clamp just in case
+        rows = cursor.fetchmany(100)
         
         result = [dict(row) for row in rows]
         conn.close()
