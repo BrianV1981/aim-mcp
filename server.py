@@ -1,155 +1,768 @@
-import sqlite3
+import base64
+import contextvars
+import hashlib
+import hmac
+import json
 import os
 import re
-import json
-import base64
-import hmac
-import hashlib
+import sqlite3
+import sys
 import time
-from contextlib import asynccontextmanager
-from starlette.applications import Starlette
-from starlette.routing import Route
-from starlette.responses import JSONResponse
-import uvicorn
-from mcp.server.sse import SseServerTransport
+from pathlib import Path
+from typing import Any
+
 from mcp.server import Server
-from mcp.types import Tool, TextContent
+from mcp.server.sse import SseServerTransport
+from mcp.types import TextContent, Tool
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Mount, Route
+import uvicorn
+
+
+AIM_MCP_DIR = Path(os.environ.get("AIM_MCP_DIR") or Path(__file__).resolve().parent).resolve()
+AIM_CONNECT_ROOT = Path(
+    os.environ.get("AIM_CONNECT_ROOT") or (Path.home() / "aim-connect")
+).resolve()
+
+
+def _load_env_fallbacks() -> None:
+    candidates: list[Path] = []
+    explicit_env = os.environ.get("AIM_MCP_ENV_FILE", "").strip()
+    if explicit_env:
+        candidates.append(Path(explicit_env))
+    candidates.append(AIM_MCP_DIR / ".env")
+    candidates.append(AIM_CONNECT_ROOT / ".env")
+
+    try:
+        from dotenv import load_dotenv  # type: ignore
+    except ImportError:
+        load_dotenv = None
+
+    for env_path in candidates:
+        if not env_path.is_file():
+            continue
+        if load_dotenv is not None:
+            load_dotenv(dotenv_path=str(env_path), override=False)
+        else:
+            for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k and k not in os.environ:
+                    os.environ[k] = v
+
+
+_load_env_fallbacks()
+
+AIM_LD_SCRIPTS = Path(
+    os.environ.get("AIM_LD_SCRIPTS") or (Path.home() / "aim-ld" / "scripts")
+)
+if AIM_LD_SCRIPTS.is_dir() and str(AIM_LD_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(AIM_LD_SCRIPTS))
 
 app = Server("leaddeeds-mcp")
+operator_email_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "operator_email", default=None
+)
 
-# Match the Vercel dashboard signing secret
-SECRET = "CccWVy6URQiMYS-UO0uSmWmNZ_fyUoxkW-njr7G6-PJ_gWlT45thhGsWtKuC0A53"
+# Positive subscriber-safe column allowlist (Black-Box IP protection).
+# Internal scraper provenance, license/filing IDs, parcel/NAL columns, PeopleFinder
+# state, and raw priority_class enums are never exposed.
+SAFE_MASTER_COLUMNS: tuple[str, ...] = (
+    "business_name",
+    "address",
+    "mailing_address",
+    "city",
+    "state",
+    "zip",
+    "county",
+    "owner_name",
+    "owner_title",
+    "contact_role",
+    "corp_officer1_name",
+    "corp_officer1_title",
+    "officer1_name",
+    "officer1_title",
+    "officer2_name",
+    "secondary_contacts",
+    "contact_phone",
+    "primary_phone",
+    "secondary_phone",
+    "phone",
+    "contact_email",
+    "email",
+    "website_url",
+    "website",
+    "linkedin_url",
+    "facebook_url",
+    "instagram_url",
+    "yelp_url",
+    "anticipated_opening",
+    "feed_summary",
+    "news_headline",
+    "news_url",
+    "seats",
+    "price",
+    "property_type",
+    "sales_angle",
+    "consultant_pitch",
+    "capacity_mgd",
+    "expiration_date",
+    "impacted_utility",
+    "lead_score",
+    "date_discovered",
+    "last_updated_date",
+)
+
+SAFE_MASTER_COLUMNS_SET = frozenset(c.lower() for c in SAFE_MASTER_COLUMNS)
+RAW_QUERY_ALLOWED_MASTER_COLUMNS = SAFE_MASTER_COLUMNS_SET | {"muted"}
+SAFE_DOSSIER_COLUMNS_SET = frozenset({"date", "markdown_content"})
+RAW_QUERY_ALLOWED_DOSSIER_COLUMNS = SAFE_DOSSIER_COLUMNS_SET | {"emailed"}
+ALLOWED_TABLES = frozenset({"master_leads", "daily_dossiers"})
+
+_ALLOWED_SQLITE_ACTIONS = {
+    sqlite3.SQLITE_SELECT,
+    sqlite3.SQLITE_READ,
+    sqlite3.SQLITE_FUNCTION,
+}
+if hasattr(sqlite3, "SQLITE_RECURSIVE"):
+    _ALLOWED_SQLITE_ACTIONS.add(sqlite3.SQLITE_RECURSIVE)
+
 
 def b64url_decode(s: str) -> bytes:
     padded = s.replace("-", "+").replace("_", "/")
     padded += "=" * ((4 - len(padded) % 4) % 4)
     return base64.b64decode(padded)
 
-def verify_ai_token(token: str) -> str:
-    """Verifies the HMAC-SHA256 token and returns the email if valid."""
+
+def _get_signing_secret() -> str:
+    return os.environ.get("LEADDEED_DOWNLOAD_SIGNING_SECRET", "").strip()
+
+
+def verify_ai_token(token: str) -> str | None:
+    """Verify HMAC-SHA256 ai-database token; fails closed when secret is unset."""
     try:
-        if not token or "." not in token:
+        secret = _get_signing_secret()
+        if not secret or not token or not isinstance(token, str) or "." not in token:
             return None
-        body_b64, sig_b64 = token.split(".", 1)
-        
-        # Verify Signature
-        expected_sig = base64.urlsafe_b64encode(
-            hmac.new(SECRET.encode(), body_b64.encode(), hashlib.sha256).digest()
-        ).decode().rstrip("=")
-        
+        parts = token.split(".")
+        if len(parts) != 2:
+            return None
+        body_b64, sig_b64 = parts
+        if not body_b64 or not sig_b64:
+            return None
+
+        expected_sig = (
+            base64.urlsafe_b64encode(
+                hmac.new(
+                    secret.encode("utf-8"),
+                    body_b64.encode("utf-8"),
+                    hashlib.sha256,
+                ).digest()
+            )
+            .decode("utf-8")
+            .rstrip("=")
+        )
         if not hmac.compare_digest(sig_b64, expected_sig):
             return None
-            
-        # Verify Payload
+
         payload = json.loads(b64url_decode(body_b64).decode("utf-8"))
-        if payload.get("p") != "ai-database" or not payload.get("e") or not payload.get("exp"):
+        if payload.get("p") != "ai-database":
             return None
-            
-        # Verify Expiration
-        if int(time.time()) > payload["exp"]:
+        raw_email = payload.get("e")
+        exp = payload.get("exp")
+        if not isinstance(raw_email, str) or not raw_email.strip() or exp is None:
             return None
-            
-        return payload["e"]
-    except Exception as e:
+        if int(time.time()) > int(exp):
+            return None
+        return raw_email.strip().lower()
+    except Exception:
         return None
 
+
+def _get_workspaces_root() -> Path:
+    env_dir = os.environ.get("AGENT_WORKSPACES_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).resolve()
+    connect_root = Path(
+        os.environ.get("AIM_CONNECT_ROOT") or (Path.home() / "aim-connect")
+    ).resolve()
+    return (connect_root / "agent_workspaces").resolve()
+
+
+def _sanitize_workspace_id(ws_id: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]", "_", (ws_id or "").strip())
+    if not cleaned or ".." in cleaned:
+        raise ValueError("Invalid workspace identifier")
+    return cleaned
+
+
 def get_db_path(email: str) -> str:
-    # Sanitize email to match the aim-connect folder format (replace non-alphanumeric with underscore)
-    sanitized = re.sub(r'[^a-zA-Z0-9]', '_', email.lower())
-    path = f"/home/kingb/aim-connect/agent_workspaces/agent-{sanitized}/shared_database/joshua.db"
-    return path
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        raise ValueError("Missing operator email")
+
+    workspaces_root = _get_workspaces_root()
+    candidates: list[str] = []
+
+    try:
+        from core.identity import resolve_workspace_id_for_email  # type: ignore
+
+        resolved = resolve_workspace_id_for_email(clean_email)
+        if resolved:
+            candidates.append(_sanitize_workspace_id(str(resolved)))
+    except Exception:
+        pass
+
+    fallback_id = _sanitize_workspace_id(re.sub(r"[^a-zA-Z0-9]", "_", clean_email))
+    if fallback_id not in candidates:
+        candidates.append(fallback_id)
+
+    verified_paths: list[Path] = []
+    for ws_id in candidates:
+        candidate = (
+            workspaces_root / f"agent-{ws_id}" / "shared_database" / "joshua.db"
+        ).resolve()
+        if not candidate.is_relative_to(workspaces_root):
+            raise ValueError("Workspace database path escaped root boundary")
+        verified_paths.append(candidate)
+        if candidate.is_file():
+            return str(candidate)
+
+    return str(verified_paths[0])
+
+
+def _get_table_columns(db_path: str, table_name: str) -> set[str]:
+    if table_name not in ALLOWED_TABLES or not os.path.exists(db_path):
+        return set()
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table_name,),
+            ).fetchall()
+        }
+        if table_name not in tables:
+            return set()
+        return {
+            str(row[1])
+            for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        }
+    finally:
+        conn.close()
+
+
+def _white_label_signal_tier(raw_priority: Any) -> str:
+    val = str(raw_priority or "").strip().upper()
+    if not val:
+        return "Verified Territory Signal"
+    if val == "AVAILABLE_PROPERTY" or val == "WATCH_LOOPNET_ONLY":
+        return "Available Commercial Property"
+    if val.startswith(("SUPER_HOT", "MULTI_HIT", "HOT_")):
+        return "Priority Multi-Signal Convergence"
+    if val.startswith("EXPANSION"):
+        return "Verified Expansion Signal"
+    if val.startswith("SINGLE_HIT") or val == "NEWS_RADAR":
+        return "Verified Early-Stage Signal"
+    if val.startswith(("WARM_", "WATCH")):
+        return "Monitored Commercial Filing"
+    return "Verified Territory Signal"
+
+
+def _make_sqlite_authorizer(raw_user_query: bool):
+    def _authorizer(
+        action: int,
+        arg1: str | None,
+        arg2: str | None,
+        dbname: str | None,
+        source: str | None,
+    ) -> int:
+        if action not in _ALLOWED_SQLITE_ACTIONS:
+            return sqlite3.SQLITE_DENY
+
+        if action == sqlite3.SQLITE_FUNCTION:
+            fn = (arg2 or "").lower()
+            if fn in {"load_extension", "fts3_tokenizer"}:
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        if action == sqlite3.SQLITE_READ:
+            tbl = (arg1 or "").lower()
+            col = (arg2 or "").lower()
+            if tbl.startswith("sqlite_") or tbl not in ALLOWED_TABLES:
+                return sqlite3.SQLITE_DENY
+            if raw_user_query and col:
+                if tbl == "master_leads" and col not in RAW_QUERY_ALLOWED_MASTER_COLUMNS:
+                    return sqlite3.SQLITE_IGNORE
+                if tbl == "daily_dossiers" and col not in RAW_QUERY_ALLOWED_DOSSIER_COLUMNS:
+                    return sqlite3.SQLITE_IGNORE
+        return sqlite3.SQLITE_OK
+
+    return _authorizer
+
+
+def _scrub_row(
+    raw_row: dict[str, Any],
+    *,
+    raw_user_query: bool,
+    is_dossier: bool,
+    disallowed_physical_cols: set[str],
+) -> dict[str, Any]:
+    if is_dossier:
+        return {
+            k: v
+            for k, v in raw_row.items()
+            if k.lower() in SAFE_DOSSIER_COLUMNS_SET
+        }
+
+    if raw_user_query:
+        out: dict[str, Any] = {}
+        for k, v in raw_row.items():
+            kl = k.lower()
+            if kl in disallowed_physical_cols or kl == "muted":
+                continue
+            out[k] = v
+        return out
+
+    # Semantic wrapper output: map white-labeled fields and strip empty/internal noise.
+    row_copy = dict(raw_row)
+    raw_dbpr_seats = row_copy.pop("dbpr_seats", None)
+    raw_seats = row_copy.pop("seats", None)
+    raw_priority = row_copy.pop("priority_class", None)
+
+    cleaned: dict[str, Any] = {}
+    for k, v in row_copy.items():
+        if k.lower() not in SAFE_MASTER_COLUMNS_SET:
+            continue
+        if v is None or v == "":
+            continue
+        cleaned[k] = v
+
+    seating = (
+        str(raw_seats).strip()
+        if raw_seats not in (None, "")
+        else (str(raw_dbpr_seats).strip() if raw_dbpr_seats not in (None, "") else "")
+    )
+    if seating:
+        cleaned["seating_capacity"] = seating
+
+    if raw_priority not in (None, ""):
+        cleaned["signal_tier"] = _white_label_signal_tier(raw_priority)
+
+    return cleaned
+
+
+def _execute_sql(
+    db_path: str,
+    query: str,
+    raw_user_query: bool = False,
+    params: tuple[Any, ...] = (),
+    is_dossier: bool = False,
+) -> list[TextContent]:
+    try:
+        if raw_user_query:
+            stripped = (query or "").strip()
+            if stripped.endswith(";"):
+                stripped = stripped[:-1].strip()
+            if (
+                not stripped
+                or ";" in stripped
+                or not re.match(r"^\s*(SELECT|WITH)\b", stripped, re.IGNORECASE)
+            ):
+                return [
+                    TextContent(
+                        type="text",
+                        text="SQL Error: Only single-statement read-only SELECT queries are permitted.",
+                    )
+                ]
+            query = stripped
+            if not re.search(r"\blimit\b", query, re.IGNORECASE):
+                query = f"{query} LIMIT 100"
+
+        master_cols = {c.lower() for c in _get_table_columns(db_path, "master_leads")}
+        disallowed_physical_cols = master_cols - SAFE_MASTER_COLUMNS_SET
+
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            if hasattr(conn, "enable_load_extension"):
+                try:
+                    conn.enable_load_extension(False)
+                except Exception:
+                    pass
+            conn.execute("PRAGMA query_only = ON")
+            conn.row_factory = sqlite3.Row
+            conn.set_authorizer(_make_sqlite_authorizer(raw_user_query=raw_user_query))
+
+            cursor = conn.cursor()
+            cursor.execute(query, params)
+            rows = cursor.fetchmany(100)
+            result = [
+                _scrub_row(
+                    dict(row),
+                    raw_user_query=raw_user_query,
+                    is_dossier=is_dossier,
+                    disallowed_physical_cols=disallowed_physical_cols,
+                )
+                for row in rows
+            ]
+        finally:
+            conn.close()
+
+        if not result:
+            return [
+                TextContent(
+                    type="text", text="Query executed successfully. 0 rows returned."
+                )
+            ]
+        return [TextContent(type="text", text=json.dumps(result, indent=2))]
+    except Exception as e:
+        return [TextContent(type="text", text=f"SQL Error: {str(e)}")]
+
+
+def _wrapper_filter_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "limit": {
+                "type": "integer",
+                "description": "Maximum number of records to return (1-100, default 25).",
+            },
+            "city": {
+                "type": "string",
+                "description": "Optional city filter (case-insensitive exact match).",
+            },
+            "county": {
+                "type": "string",
+                "description": "Optional county filter (case-insensitive exact match).",
+            },
+            "zip": {
+                "type": "string",
+                "description": "Optional 5-digit ZIP code filter.",
+            },
+        },
+    }
+
 
 @app.list_tools()
 async def list_tools() -> list[Tool]:
     return [
         Tool(
             name="query_leaddeeds_database",
-            description="Executes a read-only SQL query against the Operator's isolated LeadDeeds database (joshua.db). Always limit results to prevent massive payloads.",
+            description=(
+                "Executes a read-only SELECT query against your isolated subscriber territory "
+                "database (tables: master_leads, daily_dossiers). Always apply a LIMIT."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "The SQL query to execute (e.g., SELECT * FROM daily_dossiers LIMIT 5)"
+                        "description": "Read-only SQL SELECT query (e.g., SELECT business_name, address, city, zip FROM master_leads LIMIT 25).",
                     }
                 },
-                "required": ["query"]
-            }
-        )
+                "required": ["query"],
+            },
+        ),
+        Tool(
+            name="get_b2b_hot_leads",
+            description=(
+                "Returns prioritized B2B commercial openings and high-conviction territory "
+                "signals ordered by verified contact availability and discovery date."
+            ),
+            inputSchema=_wrapper_filter_schema(),
+        ),
+        Tool(
+            name="get_startups",
+            description=(
+                "Returns verified day-zero commercial startups and new operating entities "
+                "within your subscribed territory, excluding passive holding companies."
+            ),
+            inputSchema=_wrapper_filter_schema(),
+        ),
+        Tool(
+            name="get_direct_contacts",
+            description=(
+                "Returns territory leads that include verified principal or decision-maker "
+                "phone numbers or email addresses."
+            ),
+            inputSchema=_wrapper_filter_schema(),
+        ),
+        Tool(
+            name="get_available_properties",
+            description=(
+                "Returns currently available commercial real estate inventory in your territory. "
+                "Use for commercial real estate brokerage or site-selection workflows."
+            ),
+            inputSchema=_wrapper_filter_schema(),
+        ),
+        Tool(
+            name="get_water_utility_leads",
+            description=(
+                "Returns municipal and industrial water/wastewater infrastructure intelligence "
+                "for water-sector subscribers, ordered by lead score and discovery date."
+            ),
+            inputSchema=_wrapper_filter_schema(),
+        ),
+        Tool(
+            name="get_recent_dossiers",
+            description=(
+                "Returns your most recent curated executive intelligence dossiers in Markdown format."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "Number of recent dossiers to return (1-25, default 5).",
+                    }
+                },
+            },
+        ),
     ]
 
-# We need to store the authenticated email for the session
-# Since mcp tools don't inherently get HTTP headers, we will inject it into a global session state keyed by task or we can just use a simple session object.
-# In the official MCP Python SDK, we can use request context. For now, we will store it globally per connection.
-# Note: In a production environment, request context variables (like contextvars) are preferred.
-import contextvars
-operator_email_var = contextvars.ContextVar('operator_email', default=None)
+
+def _build_master_select_projection(existing_cols: set[str]) -> str:
+    cols: list[str] = [c for c in SAFE_MASTER_COLUMNS if c in existing_cols]
+    for internal_helper in ("dbpr_seats", "priority_class"):
+        if internal_helper in existing_cols and internal_helper not in cols:
+            cols.append(internal_helper)
+    if not cols:
+        return "business_name"
+    return ", ".join(cols)
+
+
+def _append_standard_filters(
+    where_clauses: list[str],
+    params: list[Any],
+    existing_cols: set[str],
+    arguments: dict[str, Any],
+) -> None:
+    if "muted" in existing_cols:
+        where_clauses.append("COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE')")
+    if "priority_class" in existing_cols:
+        where_clauses.append("COALESCE(priority_class, '') NOT LIKE 'MUTED%'")
+        where_clauses.append("COALESCE(priority_class, '') NOT LIKE 'ARCHIVED_STALE_%'")
+
+    for geo_col in ("city", "county"):
+        val = (arguments.get(geo_col) or "").strip() if isinstance(arguments.get(geo_col), str) else ""
+        if val and geo_col in existing_cols:
+            where_clauses.append(f"UPPER({geo_col}) = UPPER(?)")
+            params.append(val)
+
+    zip_val = (arguments.get("zip") or "").strip() if isinstance(arguments.get("zip"), str) else ""
+    if zip_val and "zip" in existing_cols:
+        where_clauses.append("zip = ?")
+        params.append(zip_val)
+
+
+def _build_order_by(existing_cols: set[str], preferred: tuple[str, ...]) -> str:
+    clauses: list[str] = []
+    for col in preferred:
+        if col in existing_cols:
+            clauses.append(f"{col} DESC")
+    return f" ORDER BY {', '.join(clauses)}" if clauses else ""
+
 
 @app.call_tool()
-async def call_tool(name: str, arguments: dict) -> list[TextContent]:
-    if name != "query_leaddeeds_database":
-        raise ValueError(f"Unknown tool: {name}")
-
-    query = arguments.get("query")
-    if not query:
-        raise ValueError("Missing 'query' argument")
-
+async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
+    args = arguments or {}
     operator_email = operator_email_var.get()
-    
     if not operator_email:
-         return [TextContent(type="text", text="Error: Unauthorized. Missing or invalid API Key in request headers.")]
-    
-    db_path = get_db_path(operator_email)
-    
-    if not os.path.exists(db_path):
-        return [TextContent(type="text", text=f"Error: Database not found for {operator_email}")]
+        return [
+            TextContent(
+                type="text",
+                text="Error: Unauthorized. Missing or invalid API Key in request headers.",
+            )
+        ]
 
     try:
-        # uri=True and mode=ro forces read-only to prevent destructive actions via MCP
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        
-        # Security: Enforce a strict limit to prevent massive payload OOMs
-        if not re.search(r'\blimit\b', query, re.IGNORECASE):
-            query = f"{query} LIMIT 100"
-            
-        cursor.execute(query)
-        # Add an additional safety clamp just in case
-        rows = cursor.fetchmany(100)
-        
-        result = [dict(row) for row in rows]
-        conn.close()
-        
-        if not result:
-            return [TextContent(type="text", text="Query executed successfully. 0 rows returned.")]
-        
-        return [TextContent(type="text", text=json.dumps(result, indent=2))]
-        
-    except Exception as e:
-        return [TextContent(type="text", text=f"SQL Error: {str(e)}")]
+        db_path = get_db_path(operator_email)
+    except ValueError:
+        return [TextContent(type="text", text="Error: Invalid workspace configuration.")]
+
+    if not os.path.exists(db_path):
+        return [
+            TextContent(type="text", text=f"Error: Database not found for {operator_email}")
+        ]
+
+    try:
+        raw_limit = int(args.get("limit", 25))
+    except (TypeError, ValueError):
+        raw_limit = 25
+    limit = max(1, min(raw_limit, 100))
+
+    if name == "query_leaddeeds_database":
+        query = args.get("query")
+        if not query or not isinstance(query, str):
+            raise ValueError("Missing 'query' argument")
+        is_dossier = bool(re.search(r"\bdaily_dossiers\b", query, re.IGNORECASE)) and not bool(
+            re.search(r"\bmaster_leads\b", query, re.IGNORECASE)
+        )
+        return _execute_sql(db_path, query, raw_user_query=True, is_dossier=is_dossier)
+
+    if name == "get_recent_dossiers":
+        dossier_cols = _get_table_columns(db_path, "daily_dossiers")
+        if not {"date", "markdown_content"}.issubset(dossier_cols):
+            return [
+                TextContent(
+                    type="text", text="Query executed successfully. 0 rows returned."
+                )
+            ]
+        dossier_limit = max(1, min(int(args.get("limit", 5)), 25))
+        where_sql = " WHERE COALESCE(emailed, 1) = 1" if "emailed" in dossier_cols else ""
+        q = f"SELECT date, markdown_content FROM daily_dossiers{where_sql} ORDER BY date DESC LIMIT ?"
+        return _execute_sql(
+            db_path,
+            q,
+            raw_user_query=False,
+            params=(dossier_limit,),
+            is_dossier=True,
+        )
+
+    existing_cols = _get_table_columns(db_path, "master_leads")
+    if not existing_cols:
+        return [
+            TextContent(type="text", text="Query executed successfully. 0 rows returned.")
+        ]
+
+    projection = _build_master_select_projection(existing_cols)
+    where_clauses: list[str] = []
+    params: list[Any] = []
+    _append_standard_filters(where_clauses, params, existing_cols, args)
+
+    if name == "get_b2b_hot_leads":
+        if "priority_class" in existing_cols:
+            where_clauses.append(
+                "("
+                "priority_class LIKE 'MULTI_HIT:%' OR "
+                "priority_class LIKE 'SINGLE_HIT:%' OR "
+                "priority_class LIKE 'SUPER_HOT_%' OR "
+                "priority_class LIKE 'HOT_%' OR "
+                "priority_class LIKE 'EXPANSION:%'"
+                ")"
+            )
+        order_sql = _build_order_by(
+            existing_cols, ("pf_target_acquired", "lead_score", "date_discovered")
+        )
+
+    elif name == "get_startups":
+        if "is_startup_opportunity" in existing_cols:
+            where_clauses.append(
+                "CAST(is_startup_opportunity AS TEXT) IN ('1', 'true', 'TRUE')"
+            )
+        elif "priority_class" in existing_cols:
+            where_clauses.append(
+                "(priority_class LIKE 'SINGLE_HIT:%' OR priority_class LIKE 'MULTI_HIT:%')"
+            )
+        order_sql = _build_order_by(
+            existing_cols, ("pf_target_acquired", "date_discovered")
+        )
+
+    elif name == "get_direct_contacts":
+        contact_checks: list[str] = []
+        if "pf_target_acquired" in existing_cols:
+            contact_checks.append(
+                "CAST(pf_target_acquired AS TEXT) IN ('1', 'true', 'TRUE')"
+            )
+        for c_col in ("contact_phone", "primary_phone", "phone", "contact_email", "email"):
+            if c_col in existing_cols:
+                contact_checks.append(f"COALESCE(TRIM({c_col}), '') != ''")
+        if not contact_checks:
+            return [
+                TextContent(
+                    type="text", text="Query executed successfully. 0 rows returned."
+                )
+            ]
+        where_clauses.append(f"({' OR '.join(contact_checks)})")
+        order_sql = _build_order_by(existing_cols, ("date_discovered",))
+
+    elif name == "get_available_properties":
+        if "priority_class" not in existing_cols:
+            return [
+                TextContent(
+                    type="text", text="Query executed successfully. 0 rows returned."
+                )
+            ]
+        where_clauses.append(
+            "priority_class IN ('AVAILABLE_PROPERTY', 'WATCH_LOOPNET_ONLY')"
+        )
+        order_sql = _build_order_by(existing_cols, ("date_discovered",))
+
+    elif name == "get_water_utility_leads":
+        water_cols = {"sales_angle", "consultant_pitch", "capacity_mgd", "impacted_utility"}
+        if not (water_cols & existing_cols):
+            return [
+                TextContent(
+                    type="text", text="Query executed successfully. 0 rows returned."
+                )
+            ]
+        order_sql = _build_order_by(existing_cols, ("lead_score", "date_discovered"))
+
+    else:
+        raise ValueError(f"Unknown tool: {name}")
+
+    where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+    params.append(limit)
+    q = f"SELECT {projection} FROM master_leads{where_sql}{order_sql} LIMIT ?"
+    return _execute_sql(db_path, q, raw_user_query=False, params=tuple(params))
 
 
 sse = SseServerTransport("/messages")
 
+
+def _extract_bearer_token(auth_header: str) -> str:
+    raw = (auth_header or "").strip()
+    if raw.lower().startswith("bearer "):
+        return raw[7:].strip()
+    return raw
+
+
 async def handle_sse(request):
-    auth_header = request.headers.get("Authorization", "")
-    token = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else auth_header
+    token = _extract_bearer_token(request.headers.get("Authorization", ""))
     email = verify_ai_token(token)
-    
     if not email:
         return JSONResponse({"error": "Unauthorized. Invalid API Key."}, status_code=401)
-        
-    # Set the context var for this request
+
     operator_email_var.set(email)
-    
     async with sse.connect_sse(request.scope, request.receive, request._send) as streams:
         await app.run(streams[0], streams[1], app.create_initialization_options())
+    return Response()
 
-starlette_app = Starlette(routes=[
-    Route("/sse", endpoint=handle_sse),
-    Route("/messages", endpoint=sse.handle_post_message, methods=["POST"]),
-])
+
+class AsgiWrapper:
+    def __init__(self, wrapped_app):
+        self.app = wrapped_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in scope.get("headers", [])
+            }
+            if "authorization" in headers:
+                token = _extract_bearer_token(headers["authorization"])
+                if not verify_ai_token(token):
+                    resp = JSONResponse(
+                        {"error": "Unauthorized. Invalid API Key."}, status_code=401
+                    )
+                    await resp(scope, receive, send)
+                    return
+        await self.app(scope, receive, send)
+
+
+starlette_app = Starlette(
+    routes=[
+        Route("/sse", endpoint=handle_sse),
+        Mount("/messages", app=AsgiWrapper(sse.handle_post_message)),
+    ]
+)
 
 if __name__ == "__main__":
-    uvicorn.run(starlette_app, host="0.0.0.0", port=8001)
+    port = int(os.environ.get("AIM_MCP_PORT", "8001"))
+    uvicorn.run(starlette_app, host="0.0.0.0", port=port)

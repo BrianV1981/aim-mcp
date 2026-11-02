@@ -1,0 +1,319 @@
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import os
+import sqlite3
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+MCP_ROOT = Path(__file__).resolve().parents[1]
+import sys
+
+if str(MCP_ROOT) not in sys.path:
+    sys.path.insert(0, str(MCP_ROOT))
+
+import server
+
+
+def _mint_token(secret: str, email: str, purpose: str = "ai-database", ttl: int = 3600) -> str:
+    payload = {"p": purpose, "e": email, "exp": int(time.time()) + ttl}
+    body = base64.urlsafe_b64encode(json.dumps(payload).encode("utf-8")).decode("utf-8").rstrip("=")
+    sig = (
+        base64.urlsafe_b64encode(hmac.new(secret.encode("utf-8"), body.encode("utf-8"), hashlib.sha256).digest())
+        .decode("utf-8")
+        .rstrip("=")
+    )
+    return f"{body}.{sig}"
+
+
+class TestAimMcpSecurity(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.workspaces_dir = Path(self.tmp.name) / "agent_workspaces"
+        self.workspaces_dir.mkdir(parents=True, exist_ok=True)
+        self.secret = "test-mcp-hmac-secret-do-not-use-in-prod"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _create_commercial_db(self, workspace_id: str) -> Path:
+        db_dir = self.workspaces_dir / f"agent-{workspace_id}" / "shared_database"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        db_path = db_dir / "joshua.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            """
+            CREATE TABLE master_leads (
+                business_name TEXT,
+                address TEXT,
+                city TEXT,
+                state TEXT,
+                zip TEXT,
+                county TEXT,
+                owner_name TEXT,
+                contact_phone TEXT,
+                contact_email TEXT,
+                website_url TEXT,
+                priority_class TEXT,
+                is_startup_opportunity TEXT,
+                pf_target_acquired INTEGER,
+                dbpr_seats TEXT,
+                dbpr_license_number TEXT,
+                fic_document_number TEXT,
+                source_provenance TEXT,
+                matched_pattern TEXT,
+                muted TEXT,
+                date_discovered TEXT,
+                last_updated_date TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO master_leads VALUES (
+                'BAYFRONT BISTRO', '400 CENTRAL AVE', 'ST PETERSBURG', 'FL', '33701', 'Pinellas',
+                'Jane Founder', '727-555-0101', 'jane@bayfront.example', 'https://bayfront.example',
+                'MULTI_HIT: DBPR+CORP', '1', 1, '120', 'SEA6212345', 'G26000012345',
+                'dbpr_hr_plan_review+sunbiz_corp', '1034_PLAN_REVIEW', '0', '2026-10-30', '2026-10-30'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO master_leads VALUES (
+                'MUTED GHOST LLC', '999 HIDDEN RD', 'TAMPA', 'FL', '33602', 'Hillsborough',
+                'Ghost User', '813-555-9999', 'ghost@example.com', '',
+                'MULTI_HIT: DBPR+CORP', '1', 1, '40', 'SEA000000', 'G000000',
+                'internal_secret', 'SECRET', '1', '2026-10-31', '2026-10-31'
+            )
+            """
+        )
+        conn.execute(
+            "CREATE TABLE daily_dossiers (date TEXT, emailed INTEGER, markdown_content TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO daily_dossiers VALUES ('2026-10-30', 1, '# Morning Dossier\n- Bayfront Bistro')"
+        )
+        conn.commit()
+        conn.close()
+        return db_path
+
+    def _create_minimal_16col_db(self, workspace_id: str) -> Path:
+        db_dir = self.workspaces_dir / f"agent-{workspace_id}" / "shared_database"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        db_path = db_dir / "joshua.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            """
+            CREATE TABLE master_leads (
+                contract_name TEXT,
+                entity_key TEXT,
+                canonical_address TEXT,
+                business_name TEXT,
+                address TEXT,
+                zip TEXT,
+                city TEXT,
+                county TEXT,
+                priority_class TEXT,
+                muted TEXT,
+                source TEXT,
+                date_discovered TEXT,
+                last_updated_date TEXT,
+                last_signal_increase_date TEXT,
+                audit_flag TEXT,
+                audit_reason TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO master_leads VALUES (
+                'test_contract', 'ek_1', '100 MAIN ST', 'MINIMAL CAFE', '100 MAIN ST', '33701',
+                'ST PETE', 'Pinellas', 'SINGLE_HIT: FIRST MOVER', '0', 'fic', '2026-10-29',
+                '2026-10-29', '2026-10-29', '', ''
+            )
+            """
+        )
+        conn.commit()
+        conn.close()
+        return db_path
+
+    def test_no_hardcoded_secrets_or_personal_paths(self) -> None:
+        for fname in ("server.py", "start_mcp.sh"):
+            text = (MCP_ROOT / fname).read_text(encoding="utf-8")
+            self.assertNotIn("/home/kingb", text, f"Hardcoded /home/kingb found in {fname}")
+            self.assertNotIn("CccWVy6URQiMYS", text, f"Hardcoded fallback secret found in {fname}")
+
+    def test_verify_ai_token_fails_closed_when_secret_missing_or_wrong_purpose(self) -> None:
+        tok = _mint_token(self.secret, "Alice@Example.com", purpose="ai-database")
+        web_tok = _mint_token(self.secret, "Alice@Example.com", purpose="web-session")
+        expired = _mint_token(self.secret, "Alice@Example.com", purpose="ai-database", ttl=-10)
+
+        with mock.patch.dict(os.environ, {"LEADDEED_DOWNLOAD_SIGNING_SECRET": ""}, clear=False):
+            self.assertIsNone(server.verify_ai_token(tok))
+
+        with mock.patch.dict(os.environ, {"LEADDEED_DOWNLOAD_SIGNING_SECRET": self.secret}, clear=False):
+            self.assertEqual(server.verify_ai_token(tok), "alice@example.com")
+            self.assertIsNone(server.verify_ai_token(web_tok))
+            self.assertIsNone(server.verify_ai_token(expired))
+            self.assertIsNone(server.verify_ai_token(tok + "tampered"))
+
+    def test_sqlite_authorizer_blocks_attach_pragma_schema_and_secret_column_aliases(self) -> None:
+        db_path = self._create_commercial_db("alice_example_com")
+        other_db = self._create_commercial_db("victim_example_com")
+
+        # 1. ATTACH DATABASE must be denied
+        attach_res = server._execute_sql(
+            str(db_path), f"ATTACH DATABASE '{other_db}' AS other", raw_user_query=True
+        )[0].text
+        self.assertTrue("Error" in attach_res or "only read-only SELECT" in attach_res, attach_res)
+
+        # 2. PRAGMA must be denied
+        pragma_res = server._execute_sql(
+            str(db_path), "PRAGMA table_info(master_leads)", raw_user_query=True
+        )[0].text
+        self.assertTrue("Error" in pragma_res or "only read-only SELECT" in pragma_res, pragma_res)
+
+        # 3. sqlite_master introspection must be denied
+        schema_res = server._execute_sql(
+            str(db_path), "SELECT sql FROM sqlite_master", raw_user_query=True
+        )[0].text
+        self.assertIn("Error", schema_res)
+
+        # 4. Aliasing banned recipe/license columns must return NULL (never raw values)
+        alias_res = server._execute_sql(
+            str(db_path),
+            "SELECT business_name, dbpr_license_number AS leaked_lic, source_provenance AS leaked_src FROM master_leads WHERE muted = '0'",
+            raw_user_query=True,
+        )[0].text
+        rows = json.loads(alias_res)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["business_name"], "BAYFRONT BISTRO")
+        self.assertIsNone(rows[0].get("leaked_lic"))
+        self.assertIsNone(rows[0].get("leaked_src"))
+        self.assertNotIn("SEA6212345", alias_res)
+        self.assertNotIn("dbpr_hr_plan_review", alias_res)
+
+        # 5. Multi-statement SQL must be rejected
+        multi_res = server._execute_sql(
+            str(db_path),
+            f"SELECT business_name FROM master_leads; ATTACH DATABASE '{other_db}' AS other",
+            raw_user_query=True,
+        )[0].text
+        self.assertIn("Error", multi_res)
+
+        # 6. SELECT * strips physical internal column keys while SELECT COUNT(*) succeeds
+        star_res = server._execute_sql(
+            str(db_path),
+            "SELECT * FROM master_leads WHERE muted = '0'",
+            raw_user_query=True,
+        )[0].text
+        star_rows = json.loads(star_res)
+        self.assertEqual(star_rows[0]["business_name"], "BAYFRONT BISTRO")
+        self.assertNotIn("dbpr_license_number", star_rows[0])
+        self.assertNotIn("source_provenance", star_rows[0])
+        self.assertNotIn("priority_class", star_rows[0])
+
+        count_res = server._execute_sql(
+            str(db_path),
+            "SELECT COUNT(*) AS total FROM master_leads WHERE muted = '0'",
+            raw_user_query=True,
+        )[0].text
+        self.assertEqual(json.loads(count_res)[0]["total"], 1)
+
+    def test_tool_catalog_contains_all_7_tools_and_zero_recipe_leaks(self) -> None:
+        tools = asyncio.run(server.list_tools())
+        names = {t.name for t in tools}
+        self.assertEqual(
+            names,
+            {
+                "query_leaddeeds_database",
+                "get_b2b_hot_leads",
+                "get_startups",
+                "get_direct_contacts",
+                "get_available_properties",
+                "get_water_utility_leads",
+                "get_recent_dossiers",
+            },
+        )
+        blob = " ".join(f"{t.name} {t.description}" for t in tools).lower()
+        for secret_term in ("loopnet", "dbpr", "sunbiz", "multi_hit", "single_hit", "pf_target_acquired"):
+            self.assertNotIn(secret_term, blob)
+
+    def test_semantic_wrappers_scrub_recipe_and_handle_16col_schema(self) -> None:
+        self._create_commercial_db("alice_example_com")
+        self._create_minimal_16col_db("min_example_com")
+
+        async def _run() -> None:
+            with mock.patch.dict(
+                os.environ,
+                {"AGENT_WORKSPACES_DIR": str(self.workspaces_dir)},
+                clear=False,
+            ):
+                server.operator_email_var.set("alice@example.com")
+                hot_text = (await server.call_tool("get_b2b_hot_leads", {"limit": 10}))[0].text
+                rows = json.loads(hot_text)
+                # Muted row must be excluded
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["business_name"], "BAYFRONT BISTRO")
+                self.assertEqual(rows[0]["seating_capacity"], "120")
+                self.assertIn("signal_tier", rows[0])
+                # Recipe & lookup-key columns must be stripped
+                for banned in (
+                    "MULTI_HIT: DBPR+CORP",
+                    "dbpr_license_number",
+                    "SEA6212345",
+                    "fic_document_number",
+                    "G26000012345",
+                    "source_provenance",
+                    "pf_target_acquired",
+                    "dbpr_seats",
+                ):
+                    self.assertNotIn(banned, hot_text)
+
+                dossier_text = (await server.call_tool("get_recent_dossiers", {"limit": 5}))[0].text
+                dossiers = json.loads(dossier_text)
+                self.assertEqual(len(dossiers), 1)
+                self.assertIn("Bayfront Bistro", dossiers[0]["markdown_content"])
+
+                # Minimal 16-column schema must not crash on missing pf_target_acquired
+                server.operator_email_var.set("min@example.com")
+                min_text = (await server.call_tool("get_b2b_hot_leads", {"limit": 10}))[0].text
+                min_rows = json.loads(min_text)
+                self.assertEqual(len(min_rows), 1)
+                self.assertEqual(min_rows[0]["business_name"], "MINIMAL CAFE")
+
+        asyncio.run(_run())
+
+    def test_concurrent_contextvar_tenant_isolation(self) -> None:
+        self._create_commercial_db("alice_example_com")
+        self._create_minimal_16col_db("min_example_com")
+
+        async def _worker(email: str, expected_biz: str) -> None:
+            server.operator_email_var.set(email)
+            await asyncio.sleep(0.02)
+            out = (await server.call_tool("get_b2b_hot_leads", {"limit": 5}))[0].text
+            rows = json.loads(out)
+            self.assertEqual(rows[0]["business_name"], expected_biz)
+
+        async def _main() -> None:
+            with mock.patch.dict(
+                os.environ,
+                {"AGENT_WORKSPACES_DIR": str(self.workspaces_dir)},
+                clear=False,
+            ):
+                await asyncio.gather(
+                    _worker("alice@example.com", "BAYFRONT BISTRO"),
+                    _worker("min@example.com", "MINIMAL CAFE"),
+                )
+
+        asyncio.run(_main())
+
+
+if __name__ == "__main__":
+    unittest.main()
