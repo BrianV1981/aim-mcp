@@ -23,17 +23,17 @@ done
 
 PORT="${AIM_MCP_PORT:-8001}"
 
-PID=$(lsof -ti:"$PORT" || true)
+PID=$(lsof -tiTCP:"$PORT" -sTCP:LISTEN || true)
 if [ -n "$PID" ]; then
   echo "Stopping existing MCP server on PID $PID..."
   kill $PID 2>/dev/null || true
   for _ in 1 2 3 4 5; do
-    if ! lsof -ti:"$PORT" >/dev/null 2>&1; then
+    if ! lsof -tiTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
       break
     fi
     sleep 0.2
   done
-  STILL_PID=$(lsof -ti:"$PORT" || true)
+  STILL_PID=$(lsof -tiTCP:"$PORT" -sTCP:LISTEN || true)
   if [ -n "$STILL_PID" ]; then
     kill -9 $STILL_PID 2>/dev/null || true
   fi
