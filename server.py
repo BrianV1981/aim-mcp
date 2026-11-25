@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import contextvars
 import hashlib
@@ -18,6 +19,8 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 import uvicorn
+
+import tickets_client
 
 
 AIM_MCP_DIR = Path(os.environ.get("AIM_MCP_DIR") or Path(__file__).resolve().parent).resolve()
@@ -524,6 +527,94 @@ async def list_tools() -> list[Tool]:
                 },
             },
         ),
+        Tool(
+            name="create_ticket",
+            description=(
+                "Opens a new support or territory-request ticket strictly under your authenticated "
+                "subscriber account (visible immediately in your dashboard Tickets tab)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": ["bug", "feature_request", "enhancement", "data_request", "question"],
+                        "description": "Ticket category.",
+                    },
+                    "title": {"type": "string", "description": "Short summary title."},
+                    "description": {"type": "string", "description": "Detailed request or issue context."},
+                    "module_context": {
+                        "type": "string",
+                        "description": "Optional module or contract context (e.g., general, outreach-crm, water-crm).",
+                    },
+                },
+                "required": ["category", "title", "description"],
+            },
+        ),
+        Tool(
+            name="list_tickets",
+            description="Lists support tickets opened under your authenticated subscriber email.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["OPEN", "CLOSED", "ALL"],
+                        "description": "Filter by ticket status (default OPEN).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of tickets to return (1-50, default 25).",
+                    },
+                },
+            },
+        ),
+        Tool(
+            name="get_ticket",
+            description="Returns a single ticket and its full comment thread for your authenticated email.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "ticket_number": {"type": "integer", "description": "Numeric ticket ID (e.g., 12)."}
+                },
+                "required": ["ticket_number"],
+            },
+        ),
+        Tool(
+            name="reply_ticket",
+            description="Appends a follow-up comment to one of your support tickets.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "ticket_number": {"type": "integer", "description": "Numeric ticket ID."},
+                    "body": {"type": "string", "description": "Comment body."},
+                },
+                "required": ["ticket_number", "body"],
+            },
+        ),
+        Tool(
+            name="edit_ticket_comment",
+            description="Edits an existing comment that you posted on one of your support tickets.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "comment_id": {"type": "string", "description": "UUID of the comment to edit."},
+                    "body": {"type": "string", "description": "Updated comment body."},
+                },
+                "required": ["comment_id", "body"],
+            },
+        ),
+        Tool(
+            name="close_ticket",
+            description="Closes an open support ticket belonging to your authenticated account.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "ticket_number": {"type": "integer", "description": "Numeric ticket ID to close."}
+                },
+                "required": ["ticket_number"],
+            },
+        ),
     ]
 
 
@@ -580,6 +671,80 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
                 text="Error: Unauthorized. Missing or invalid API Key in request headers.",
             )
         ]
+
+    if name in {
+        "create_ticket",
+        "list_tickets",
+        "get_ticket",
+        "reply_ticket",
+        "edit_ticket_comment",
+        "close_ticket",
+    }:
+        op_id = _sanitize_workspace_id(re.sub(r"[^a-zA-Z0-9]", "_", operator_email))
+        try:
+            from core.identity import resolve_workspace_id_for_email  # type: ignore
+
+            resolved_id = resolve_workspace_id_for_email(operator_email)
+            if resolved_id:
+                op_id = _sanitize_workspace_id(str(resolved_id))
+        except Exception:
+            pass
+        try:
+            if name == "create_ticket":
+                res = await asyncio.to_thread(
+                    tickets_client.create_ticket,
+                    operator_email,
+                    operator_id=op_id,
+                    category=str(args.get("category") or "question"),
+                    title=str(args.get("title") or ""),
+                    description=str(args.get("description") or ""),
+                    module_context=str(args.get("module_context") or "general"),
+                    source="mcp_agent",
+                )
+                return [TextContent(type="text", text=json.dumps({"ok": True, "ticket": res}, indent=2))]
+            if name == "list_tickets":
+                res = await asyncio.to_thread(
+                    tickets_client.list_tickets,
+                    operator_email,
+                    status=str(args.get("status") or "OPEN"),
+                    limit=int(args.get("limit") or 25),
+                )
+                return [TextContent(type="text", text=json.dumps({"ok": True, "tickets": res}, indent=2))]
+            if name == "get_ticket":
+                res = await asyncio.to_thread(
+                    tickets_client.get_ticket_thread,
+                    operator_email,
+                    int(args.get("ticket_number")),
+                )
+                if not res:
+                    return [TextContent(type="text", text="Error: Ticket not found for your account.")]
+                return [TextContent(type="text", text=json.dumps({"ok": True, **res}, indent=2))]
+            if name == "reply_ticket":
+                res = await asyncio.to_thread(
+                    tickets_client.reply_ticket,
+                    operator_email,
+                    ticket_number=int(args.get("ticket_number")),
+                    body=str(args.get("body") or ""),
+                    source="mcp_agent",
+                )
+                return [TextContent(type="text", text=json.dumps({"ok": True, "comment": res}, indent=2))]
+            if name == "edit_ticket_comment":
+                res = await asyncio.to_thread(
+                    tickets_client.edit_ticket_comment,
+                    operator_email,
+                    comment_id=str(args.get("comment_id") or ""),
+                    body=str(args.get("body") or ""),
+                )
+                return [TextContent(type="text", text=json.dumps({"ok": True, "comment": res}, indent=2))]
+            if name == "close_ticket":
+                res = await asyncio.to_thread(
+                    tickets_client.close_ticket,
+                    operator_email,
+                    ticket_number=int(args.get("ticket_number")),
+                )
+                return [TextContent(type="text", text=json.dumps({"ok": True, "ticket": res}, indent=2))]
+        except Exception as exc:
+            return [TextContent(type="text", text=json.dumps({"ok": False, "error": str(exc)}))]
 
     try:
         db_path = get_db_path(operator_email)

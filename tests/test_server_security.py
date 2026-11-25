@@ -239,6 +239,12 @@ class TestAimMcpSecurity(unittest.TestCase):
                 "get_available_properties",
                 "get_water_utility_leads",
                 "get_recent_dossiers",
+                "create_ticket",
+                "list_tickets",
+                "get_ticket",
+                "reply_ticket",
+                "edit_ticket_comment",
+                "close_ticket",
             },
         )
         blob = " ".join(f"{t.name} {t.description}" for t in tools).lower()
@@ -313,6 +319,60 @@ class TestAimMcpSecurity(unittest.TestCase):
                 )
 
         asyncio.run(_main())
+
+    def test_ticket_tools_enforce_per_email_isolation_and_strip_github_fields(self) -> None:
+        async def _run() -> None:
+            server.operator_email_var.set("alice@example.com")
+            with mock.patch("tickets_client._rest_request") as m_rest:
+                # 1. Rate-limit check returns 0 tickets, POST returns created row w/ internal fields
+                m_rate = mock.MagicMock()
+                m_rate.json.return_value = []
+                m_post = mock.MagicMock()
+                m_post.json.return_value = [
+                    {
+                        "id": "11111111-1111-1111-1111-111111111111",
+                        "ticket_number": 42,
+                        "submitter_email": "alice@example.com",
+                        "operator_id": "op_alice",
+                        "category": "data_request",
+                        "module_context": "outreach-crm",
+                        "source": "mcp_agent",
+                        "title": "Add ZIP 33705",
+                        "description": "Please check https://github.com/org/repo/issues/42",
+                        "status": "OPEN",
+                        "email_subscribed": False,
+                        "github_issue_number": 999,
+                        "sync_status": "PENDING_CREATE",
+                    }
+                ]
+                m_rest.side_effect = [m_rate, m_post]
+                out = (
+                    await server.call_tool(
+                        "create_ticket",
+                        {
+                            "category": "data_request",
+                            "title": "Add ZIP 33705",
+                            "description": "Please check https://github.com/org/repo/issues/42",
+                            "module_context": "outreach-crm",
+                        },
+                    )
+                )[0].text
+                parsed = json.loads(out)
+                self.assertTrue(parsed["ok"])
+                self.assertEqual(parsed["ticket"]["ticket_number"], 42)
+                self.assertNotIn("github_issue_number", parsed["ticket"])
+                self.assertNotIn("sync_status", parsed["ticket"])
+                self.assertNotIn("github.com", parsed["ticket"]["description"])
+
+                # 2. list_tickets strictly queries ilike.alice@example.com
+                m_list = mock.MagicMock()
+                m_list.json.return_value = []
+                m_rest.side_effect = [m_list]
+                await server.call_tool("list_tickets", {"status": "OPEN"})
+                call_kwargs = m_rest.call_args.kwargs
+                self.assertEqual(call_kwargs["params"]["submitter_email"], "ilike.alice@example.com")
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":
