@@ -374,6 +374,43 @@ class TestAimMcpSecurity(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_issue_2_requirements_pins_mcp_1x_and_oom_row_clamp(self) -> None:
+        repo_root = Path(server.__file__).resolve().parent
+        reqs_file = repo_root / "requirements.txt"
+        self.assertTrue(reqs_file.is_file(), "Missing tracked requirements.txt in aim-mcp")
+        reqs_text = reqs_file.read_text(encoding="utf-8")
+        self.assertIn("mcp>=1.29.0,<2.0.0", reqs_text)
+        self.assertIn("uvicorn", reqs_text)
+        self.assertIn("starlette", reqs_text)
+        self.assertIn("httpx", reqs_text)
+
+        start_sh = (repo_root / "start_mcp.sh").read_text(encoding="utf-8")
+        self.assertIn("venv/bin/uvicorn", start_sh)
+        self.assertIn("-sTCP:LISTEN", start_sh)
+
+        # Insert 135 rows and verify unbounded SELECT clamps strictly to 100 rows (#2 OOM guard)
+        bulk_ws = self.workspaces_dir / "agent-bulk_example_com"
+        bulk_ws.mkdir(parents=True, exist_ok=True)
+        bulk_db = bulk_ws / "joshua.db"
+        conn = sqlite3.connect(str(bulk_db))
+        conn.execute(
+            "CREATE TABLE master_leads (id INTEGER PRIMARY KEY, business_name TEXT, city TEXT, zip TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO master_leads (business_name, city, zip) VALUES (?, 'TAMPA', '33602')",
+            [(f"LEAD_{idx:03d}",) for idx in range(135)],
+        )
+        conn.commit()
+        conn.close()
+
+        raw = server._execute_sql(
+            str(bulk_db),
+            "SELECT business_name, city, zip FROM master_leads",
+            raw_user_query=True,
+        )[0].text
+        rows = json.loads(raw)
+        self.assertEqual(len(rows), 100)
+
 
 if __name__ == "__main__":
     unittest.main()
