@@ -502,6 +502,56 @@ class TestAimMcpSecurity(unittest.TestCase):
             finally:
                 server._SSE_SESSION_TENANTS.pop(sid_hex, None)
 
+    def test_issue_6_progress_handler_aborts_runaway_cross_join_non_blocking(self) -> None:
+        heavy_ws = self.workspaces_dir / "agent-heavy_example_com" / "shared_database"
+        heavy_ws.mkdir(parents=True, exist_ok=True)
+        heavy_db = heavy_ws / "joshua.db"
+        conn = sqlite3.connect(str(heavy_db))
+        conn.execute("CREATE TABLE master_leads (business_name TEXT, city TEXT)")
+        conn.executemany(
+            "INSERT INTO master_leads VALUES (?, 'TAMPA')",
+            [(f"BIZ_{i}",) for i in range(80)],
+        )
+        conn.commit()
+        conn.close()
+
+        async def _run() -> None:
+            server.operator_email_var.set("heavy@example.com")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AGENT_WORKSPACES_DIR": str(self.workspaces_dir),
+                    "AIM_MCP_SQL_TIMEOUT_SEC": "0.05",
+                },
+                clear=False,
+            ):
+                # 5-way self-join (80^5 = 3.2 billion rows scanned before aggregation)
+                # must abort within ~50ms while concurrent event-loop tasks keep ticking!
+                ticks = 0
+
+                async def _heartbeat() -> None:
+                    nonlocal ticks
+                    for _ in range(5):
+                        await asyncio.sleep(0.01)
+                        ticks += 1
+
+                runaway_sql = (
+                    "SELECT COUNT(*) AS c FROM master_leads a, master_leads b, "
+                    "master_leads c, master_leads d, master_leads e "
+                    "WHERE a.business_name != b.business_name"
+                )
+                t0 = time.monotonic()
+                res, _ = await asyncio.gather(
+                    server.call_tool("query_leaddeeds_database", {"query": runaway_sql}),
+                    _heartbeat(),
+                )
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.75)
+                self.assertGreaterEqual(ticks, 3, "Event loop was blocked during SQLite query")
+                self.assertIn("exceeded", res[0].text.lower())
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

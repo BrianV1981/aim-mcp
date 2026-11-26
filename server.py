@@ -365,6 +365,15 @@ def _scrub_row(
     return cleaned
 
 
+def _get_sql_timeout_sec() -> float:
+    raw = os.environ.get("AIM_MCP_SQL_TIMEOUT_SEC", "2.5").strip()
+    try:
+        val = float(raw)
+        return max(0.02, min(val, 30.0))
+    except ValueError:
+        return 2.5
+
+
 def _execute_sql(
     db_path: str,
     query: str,
@@ -372,6 +381,7 @@ def _execute_sql(
     params: tuple[Any, ...] = (),
     is_dossier: bool = False,
 ) -> list[TextContent]:
+    timeout_sec = _get_sql_timeout_sec()
     try:
         if raw_user_query:
             stripped = (query or "").strip()
@@ -395,7 +405,12 @@ def _execute_sql(
         master_cols = {c.lower() for c in _get_table_columns(db_path, "master_leads")}
         disallowed_physical_cols = master_cols - SAFE_MASTER_COLUMNS_SET
 
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        deadline = time.monotonic() + timeout_sec
+
+        def _progress_guard() -> int:
+            return 1 if time.monotonic() > deadline else 0
+
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=timeout_sec)
         try:
             if hasattr(conn, "enable_load_extension"):
                 try:
@@ -404,6 +419,7 @@ def _execute_sql(
                     pass
             conn.execute("PRAGMA query_only = ON")
             conn.row_factory = sqlite3.Row
+            conn.set_progress_handler(_progress_guard, 2000)
             conn.set_authorizer(_make_sqlite_authorizer(raw_user_query=raw_user_query))
 
             cursor = conn.cursor()
@@ -428,6 +444,18 @@ def _execute_sql(
                 )
             ]
         return [TextContent(type="text", text=json.dumps(result, indent=2))]
+    except sqlite3.OperationalError as e:
+        if "interrupted" in str(e).lower():
+            return [
+                TextContent(
+                    type="text",
+                    text=(
+                        f"SQL Error: Query exceeded {timeout_sec:.2f}s execution budget. "
+                        "Add stricter WHERE filters or avoid cross-joins."
+                    ),
+                )
+            ]
+        return [TextContent(type="text", text=f"SQL Error: {str(e)}")]
     except Exception as e:
         return [TextContent(type="text", text=f"SQL Error: {str(e)}")]
 
@@ -773,10 +801,12 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
         is_dossier = bool(re.search(r"\bdaily_dossiers\b", query, re.IGNORECASE)) and not bool(
             re.search(r"\bmaster_leads\b", query, re.IGNORECASE)
         )
-        return _execute_sql(db_path, query, raw_user_query=True, is_dossier=is_dossier)
+        return await asyncio.to_thread(
+            _execute_sql, db_path, query, True, (), is_dossier
+        )
 
     if name == "get_recent_dossiers":
-        dossier_cols = _get_table_columns(db_path, "daily_dossiers")
+        dossier_cols = await asyncio.to_thread(_get_table_columns, db_path, "daily_dossiers")
         if not {"date", "markdown_content"}.issubset(dossier_cols):
             return [
                 TextContent(
@@ -786,15 +816,11 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
         dossier_limit = max(1, min(int(args.get("limit", 5)), 25))
         where_sql = " WHERE COALESCE(emailed, 1) = 1" if "emailed" in dossier_cols else ""
         q = f"SELECT date, markdown_content FROM daily_dossiers{where_sql} ORDER BY date DESC LIMIT ?"
-        return _execute_sql(
-            db_path,
-            q,
-            raw_user_query=False,
-            params=(dossier_limit,),
-            is_dossier=True,
+        return await asyncio.to_thread(
+            _execute_sql, db_path, q, False, (dossier_limit,), True
         )
 
-    existing_cols = _get_table_columns(db_path, "master_leads")
+    existing_cols = await asyncio.to_thread(_get_table_columns, db_path, "master_leads")
     if not existing_cols:
         return [
             TextContent(type="text", text="Query executed successfully. 0 rows returned.")
@@ -879,7 +905,7 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
     where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
     params.append(limit)
     q = f"SELECT {projection} FROM master_leads{where_sql}{order_sql} LIMIT ?"
-    return _execute_sql(db_path, q, raw_user_query=False, params=tuple(params))
+    return await asyncio.to_thread(_execute_sql, db_path, q, False, tuple(params))
 
 
 _TRANSPORT_SECURITY = TransportSecuritySettings(enable_dns_rebinding_protection=False)
