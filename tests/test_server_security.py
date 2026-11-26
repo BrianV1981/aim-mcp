@@ -154,10 +154,18 @@ class TestAimMcpSecurity(unittest.TestCase):
         web_tok = _mint_token(self.secret, "Alice@Example.com", purpose="web-session")
         expired = _mint_token(self.secret, "Alice@Example.com", purpose="ai-database", ttl=-10)
 
-        with mock.patch.dict(os.environ, {"LEADDEED_DOWNLOAD_SIGNING_SECRET": ""}, clear=False):
+        with mock.patch.dict(
+            os.environ,
+            {"LEADDEED_DOWNLOAD_SIGNING_SECRET": "", "AIM_GATEWAY_SIGNING_SECRET": ""},
+            clear=False,
+        ):
             self.assertIsNone(server.verify_ai_token(tok))
 
-        with mock.patch.dict(os.environ, {"LEADDEED_DOWNLOAD_SIGNING_SECRET": self.secret}, clear=False):
+        with mock.patch.dict(
+            os.environ,
+            {"LEADDEED_DOWNLOAD_SIGNING_SECRET": self.secret, "AIM_GATEWAY_SIGNING_SECRET": ""},
+            clear=False,
+        ):
             self.assertEqual(server.verify_ai_token(tok), "alice@example.com")
             self.assertIsNone(server.verify_ai_token(web_tok))
             self.assertIsNone(server.verify_ai_token(expired))
@@ -410,6 +418,89 @@ class TestAimMcpSecurity(unittest.TestCase):
         )[0].text
         rows = json.loads(raw)
         self.assertEqual(len(rows), 100)
+
+    def test_issue_5_gateway_signing_secret_and_messages_session_tenant_binding(self) -> None:
+        alice_tok = _mint_token(self.secret, "alice@example.com")
+        bob_tok = _mint_token(self.secret, "bob@example.com")
+
+        # 1. AIM_GATEWAY_SIGNING_SECRET works even when LEADDEED_DOWNLOAD_SIGNING_SECRET is empty
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AIM_GATEWAY_SIGNING_SECRET": self.secret,
+                "LEADDEED_DOWNLOAD_SIGNING_SECRET": "",
+            },
+            clear=False,
+        ):
+            self.assertEqual(server.verify_ai_token(alice_tok), "alice@example.com")
+
+            # Fail closed when both are unset
+            with mock.patch.dict(os.environ, {"AIM_GATEWAY_SIGNING_SECRET": ""}, clear=False):
+                self.assertIsNone(server.verify_ai_token(alice_tok))
+
+            # 2. Test AsgiWrapper session-to-tenant binding
+            captured_email: list[str | None] = []
+
+            async def _dummy_inner(scope, receive, send):
+                captured_email.append(server.operator_email_var.get())
+                from starlette.responses import JSONResponse
+
+                resp = JSONResponse({"accepted": True}, status_code=202)
+                await resp(scope, receive, send)
+
+            wrapped = server.AsgiWrapper(_dummy_inner)
+            sid_hex = "0123456789abcdef0123456789abcdef"
+
+            async def _call_asgi(query_str: str, auth_hdr: str | None = None) -> int:
+                status_holder: list[int] = []
+                hdrs = []
+                if auth_hdr is not None:
+                    hdrs.append((b"authorization", auth_hdr.encode("latin-1")))
+                scope = {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/messages/",
+                    "query_string": query_str.encode("latin-1"),
+                    "headers": hdrs,
+                }
+
+                async def _recv():
+                    return {"type": "http.request", "body": b"{}", "more_body": False}
+
+                async def _send(msg):
+                    if msg["type"] == "http.response.start":
+                        status_holder.append(msg["status"])
+
+                await wrapped(scope, _recv, _send)
+                return status_holder[0]
+
+            # Unbound session_id without Authorization -> 401
+            self.assertEqual(asyncio.run(_call_asgi(f"session_id={sid_hex}")), 401)
+
+            # Bind session_id to alice@example.com
+            server._SSE_SESSION_TENANTS[sid_hex] = "alice@example.com"
+            try:
+                # Cross-tenant Bob token against Alice's session_id -> 403 Forbidden
+                self.assertEqual(
+                    asyncio.run(_call_asgi(f"session_id={sid_hex}", f"Bearer {bob_tok}")),
+                    403,
+                )
+                # Invalid token -> 401
+                self.assertEqual(
+                    asyncio.run(_call_asgi(f"session_id={sid_hex}", "Bearer bad.token")),
+                    401,
+                )
+                # Matching Alice token -> 202
+                self.assertEqual(
+                    asyncio.run(_call_asgi(f"session_id={sid_hex}", f"Bearer {alice_tok}")),
+                    202,
+                )
+                # Bound session_id without repeating Authorization header -> 202 with Alice ContextVar
+                captured_email.clear()
+                self.assertEqual(asyncio.run(_call_asgi(f"session_id={sid_hex}")), 202)
+                self.assertEqual(captured_email[-1], "alice@example.com")
+            finally:
+                server._SSE_SESSION_TENANTS.pop(sid_hex, None)
 
 
 if __name__ == "__main__":

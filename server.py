@@ -14,6 +14,7 @@ from typing import Any
 
 from mcp.server import Server
 from mcp.server.sse import SseServerTransport
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import TextContent, Tool
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response
@@ -143,7 +144,10 @@ def b64url_decode(s: str) -> bytes:
 
 
 def _get_signing_secret() -> str:
-    return os.environ.get("LEADDEED_DOWNLOAD_SIGNING_SECRET", "").strip()
+    return (
+        os.environ.get("AIM_GATEWAY_SIGNING_SECRET", "").strip()
+        or os.environ.get("LEADDEED_DOWNLOAD_SIGNING_SECRET", "").strip()
+    )
 
 
 def verify_ai_token(token: str) -> str | None:
@@ -878,7 +882,19 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
     return _execute_sql(db_path, q, raw_user_query=False, params=tuple(params))
 
 
-sse = SseServerTransport("/messages")
+_TRANSPORT_SECURITY = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+sse = SseServerTransport("/messages", security_settings=_TRANSPORT_SECURITY)
+_SSE_SESSION_TENANTS: dict[str, str] = {}
+_SESSION_ID_RE = re.compile(r"session_id=([0-9a-fA-F-]+)")
+
+
+def _normalize_session_hex(raw_sid: str | None) -> str:
+    if not raw_sid:
+        return ""
+    cleaned = raw_sid.strip().replace("-", "").lower()
+    if len(cleaned) == 32 and all(c in "0123456789abcdef" for c in cleaned):
+        return cleaned
+    return ""
 
 
 def _extract_bearer_token(auth_header: str) -> str:
@@ -895,8 +911,27 @@ async def handle_sse(request):
         return JSONResponse({"error": "Unauthorized. Invalid API Key."}, status_code=401)
 
     operator_email_var.set(email)
-    async with sse.connect_sse(request.scope, request.receive, request._send) as streams:
-        await app.run(streams[0], streams[1], app.create_initialization_options())
+    bound_sid_holder: list[str] = []
+
+    async def _capturing_send(message):
+        if not bound_sid_holder and message.get("type") == "http.response.body":
+            body_bytes = message.get("body") or b""
+            if b"session_id=" in body_bytes:
+                text = body_bytes.decode("utf-8", errors="ignore")
+                m = _SESSION_ID_RE.search(text)
+                if m:
+                    norm_sid = _normalize_session_hex(m.group(1))
+                    if norm_sid:
+                        bound_sid_holder.append(norm_sid)
+                        _SSE_SESSION_TENANTS[norm_sid] = email
+        await request._send(message)
+
+    try:
+        async with sse.connect_sse(request.scope, request.receive, _capturing_send) as streams:
+            await app.run(streams[0], streams[1], app.create_initialization_options())
+    finally:
+        for sid in bound_sid_holder:
+            _SSE_SESSION_TENANTS.pop(sid, None)
     return Response()
 
 
@@ -910,14 +945,39 @@ class AsgiWrapper:
                 k.decode("latin-1").lower(): v.decode("latin-1")
                 for k, v in scope.get("headers", [])
             }
+            from urllib.parse import parse_qs
+
+            qs = parse_qs((scope.get("query_string") or b"").decode("latin-1"))
+            raw_sid = (qs.get("session_id") or [""])[0]
+            norm_sid = _normalize_session_hex(raw_sid)
+            bound_email = _SSE_SESSION_TENANTS.get(norm_sid) if norm_sid else None
+
             if "authorization" in headers:
                 token = _extract_bearer_token(headers["authorization"])
-                if not verify_ai_token(token):
+                token_email = verify_ai_token(token)
+                if not token_email:
                     resp = JSONResponse(
                         {"error": "Unauthorized. Invalid API Key."}, status_code=401
                     )
                     await resp(scope, receive, send)
                     return
+                if bound_email and token_email != bound_email:
+                    resp = JSONResponse(
+                        {"error": "Forbidden. Session belongs to a different tenant."},
+                        status_code=403,
+                    )
+                    await resp(scope, receive, send)
+                    return
+                operator_email_var.set(token_email)
+            elif norm_sid:
+                if not bound_email:
+                    resp = JSONResponse(
+                        {"error": "Unauthorized. Unknown or expired SSE session."},
+                        status_code=401,
+                    )
+                    await resp(scope, receive, send)
+                    return
+                operator_email_var.set(bound_email)
         await self.app(scope, receive, send)
 
 
