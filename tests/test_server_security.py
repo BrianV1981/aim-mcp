@@ -713,6 +713,101 @@ class TestAimMcpSecurity(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_issue_8_streamable_http_mcp_endpoint_and_health_check(self) -> None:
+        import httpx
+
+        self._create_commercial_db("alice_example_com")
+        self._create_minimal_16col_db("bob_example_com")
+        alice_tok = _mint_token(self.secret, "alice@example.com")
+        bob_tok = _mint_token(self.secret, "bob@example.com")
+
+        async def _run() -> None:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AIM_GATEWAY_SIGNING_SECRET": self.secret,
+                    "AGENT_WORKSPACES_DIR": str(self.workspaces_dir),
+                },
+                clear=False,
+            ):
+                async with server._lifespan(server._base_starlette):
+                    transport = httpx.ASGITransport(app=server.starlette_app)
+                    async with httpx.AsyncClient(
+                        transport=transport, base_url="https://mcp.example.org"
+                    ) as client:
+                        # 1. Unauthenticated /health succeeds
+                        h_res = await client.get("/health")
+                        self.assertEqual(h_res.status_code, 200)
+                        h_json = h_res.json()
+                        self.assertEqual(h_json["status"], "ok")
+                        self.assertIn("streamable-http", h_json["transports"])
+
+                        # 2. Unauthenticated POST /mcp rejects 401 without 307 redirect
+                        unauth = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
+                        self.assertEqual(unauth.status_code, 401)
+
+                        # 3. Authenticated Streamable HTTP initialize + tools/call round-trip
+                        mcp_headers = {
+                            "Authorization": f"Bearer {alice_tok}",
+                            "Accept": "application/json, text/event-stream",
+                            "Content-Type": "application/json",
+                        }
+                        init_res = await client.post(
+                            "/mcp",
+                            headers=mcp_headers,
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "initialize",
+                                "params": {
+                                    "protocolVersion": "2025-03-26",
+                                    "capabilities": {},
+                                    "clientInfo": {"name": "test-client", "version": "1.0.0"},
+                                },
+                            },
+                        )
+                        self.assertEqual(init_res.status_code, 200, init_res.text)
+                        mcp_sid = init_res.headers.get("mcp-session-id")
+                        self.assertTrue(mcp_sid, "Expected mcp-session-id response header")
+
+                        # 4. Cross-tenant Bob cannot hijack Alice's mcp-session-id -> 403
+                        hijack_res = await client.post(
+                            "/mcp",
+                            headers={
+                                "Authorization": f"Bearer {bob_tok}",
+                                "Accept": "application/json, text/event-stream",
+                                "Content-Type": "application/json",
+                                "mcp-session-id": mcp_sid,
+                            },
+                            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                        )
+                        self.assertEqual(hijack_res.status_code, 403)
+
+                        # 5. Alice completes initialized notification + tools/call
+                        sess_headers = {**mcp_headers, "mcp-session-id": mcp_sid}
+                        notif_res = await client.post(
+                            "/mcp",
+                            headers=sess_headers,
+                            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                        )
+                        self.assertIn(notif_res.status_code, (200, 202, 204))
+
+                        call_res = await client.post(
+                            "/mcp",
+                            headers=sess_headers,
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": 3,
+                                "method": "tools/call",
+                                "params": {"name": "get_b2b_hot_leads", "arguments": {"limit": 5}},
+                            },
+                        )
+                        self.assertEqual(call_res.status_code, 200, call_res.text)
+                        self.assertIn("BAYFRONT BISTRO", call_res.text)
+                        self.assertNotIn("MINIMAL CAFE", call_res.text)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

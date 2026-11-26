@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 import contextvars
 import hashlib
 import hmac
@@ -14,6 +15,7 @@ from typing import Any
 
 from mcp.server import Server
 from mcp.server.sse import SseServerTransport
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import TextContent, Tool
 from starlette.applications import Starlette
@@ -820,10 +822,26 @@ def _build_order_by(existing_cols: set[str], preferred: tuple[str, ...]) -> str:
     return f" ORDER BY {', '.join(clauses)}" if clauses else ""
 
 
+def _resolve_active_operator_email() -> str | None:
+    email = operator_email_var.get()
+    if email:
+        return email
+    try:
+        req_ctx = app.request_context
+        req = getattr(req_ctx, "request", None)
+        if req is not None and hasattr(req, "scope"):
+            scoped_email = req.scope.get("aim_operator_email")
+            if isinstance(scoped_email, str) and scoped_email:
+                return scoped_email
+    except LookupError:
+        pass
+    return None
+
+
 @app.call_tool()
 async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
     args = arguments or {}
-    operator_email = operator_email_var.get()
+    operator_email = _resolve_active_operator_email()
     if not operator_email:
         return [
             TextContent(
@@ -1200,12 +1218,119 @@ class AsgiWrapper:
         await self.app(scope, receive, send)
 
 
-starlette_app = Starlette(
+_MCP_HTTP_SESSION_TENANTS: dict[str, str] = {}
+_ACTIVE_STREAMABLE_MANAGER: list[StreamableHTTPSessionManager] = []
+
+
+async def handle_health(request):
+    return JSONResponse(
+        {
+            "status": "ok",
+            "service": "aim-mcp",
+            "transports": ["streamable-http", "sse"],
+            "endpoints": {"streamable_http": "/mcp", "sse": "/sse", "messages": "/messages"},
+        }
+    )
+
+
+class StreamableHttpAuthDispatcher:
+    """Wraps Starlette so `/mcp` and `/mcp/` dispatch directly without 307 redirects."""
+
+    def __init__(self, inner_app: Starlette):
+        self.inner_app = inner_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            path = scope.get("path") or ""
+            if path in ("/mcp", "/mcp/"):
+                headers = {
+                    k.decode("latin-1").lower(): v.decode("latin-1")
+                    for k, v in scope.get("headers", [])
+                }
+                token = _extract_bearer_token(headers.get("authorization", ""))
+                email = verify_ai_token(token)
+                if not email:
+                    resp = JSONResponse(
+                        {"error": "Unauthorized. Invalid API Key."}, status_code=401
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+                mcp_sid = (headers.get("mcp-session-id") or "").strip()
+                if mcp_sid:
+                    bound = _MCP_HTTP_SESSION_TENANTS.get(mcp_sid)
+                    if bound and bound != email:
+                        resp = JSONResponse(
+                            {"error": "Forbidden. MCP session belongs to a different tenant."},
+                            status_code=403,
+                        )
+                        await resp(scope, receive, send)
+                        return
+
+                if not _ACTIVE_STREAMABLE_MANAGER:
+                    resp = JSONResponse(
+                        {"error": "Streamable HTTP session manager not initialized."},
+                        status_code=503,
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+                scope["aim_operator_email"] = email
+                tok_reset = operator_email_var.set(email)
+                method = (scope.get("method") or "POST").upper()
+
+                async def _capturing_mcp_send(message):
+                    if message.get("type") == "http.response.start":
+                        for hk, hv in message.get("headers") or []:
+                            if hk.decode("latin-1").lower() == "mcp-session-id":
+                                new_sid = hv.decode("latin-1").strip()
+                                if new_sid:
+                                    if method == "DELETE":
+                                        _MCP_HTTP_SESSION_TENANTS.pop(new_sid, None)
+                                    else:
+                                        _MCP_HTTP_SESSION_TENANTS[new_sid] = email
+                    await send(message)
+
+                try:
+                    await _ACTIVE_STREAMABLE_MANAGER[-1].handle_request(
+                        scope, receive, _capturing_mcp_send
+                    )
+                    if method == "DELETE" and mcp_sid:
+                        _MCP_HTTP_SESSION_TENANTS.pop(mcp_sid, None)
+                finally:
+                    operator_email_var.reset(tok_reset)
+                return
+
+        await self.inner_app(scope, receive, send)
+
+
+@contextlib.asynccontextmanager
+async def _lifespan(_starlette: Starlette):
+    manager = StreamableHTTPSessionManager(
+        app=app,
+        json_response=False,
+        stateless=False,
+        security_settings=_TRANSPORT_SECURITY,
+    )
+    async with manager.run():
+        _ACTIVE_STREAMABLE_MANAGER.append(manager)
+        try:
+            yield
+        finally:
+            _ACTIVE_STREAMABLE_MANAGER.pop()
+            _MCP_HTTP_SESSION_TENANTS.clear()
+
+
+_base_starlette = Starlette(
     routes=[
+        Route("/health", endpoint=handle_health, methods=["GET", "HEAD"]),
         Route("/sse", endpoint=handle_sse),
         Mount("/messages", app=AsgiWrapper(sse.handle_post_message)),
-    ]
+    ],
+    lifespan=_lifespan,
 )
+
+starlette_app = StreamableHttpAuthDispatcher(_base_starlette)
 
 if __name__ == "__main__":
     port = int(os.environ.get("AIM_MCP_PORT", "8001"))
