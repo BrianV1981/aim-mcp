@@ -144,7 +144,7 @@ class TestAimMcpSecurity(unittest.TestCase):
         return db_path
 
     def test_no_hardcoded_secrets_or_personal_paths(self) -> None:
-        for fname in ("server.py", "start_mcp.sh"):
+        for fname in ("server.py", "start_mcp.sh", "README.md", ".env.example"):
             text = (MCP_ROOT / fname).read_text(encoding="utf-8")
             self.assertNotIn("/home/kingb", text, f"Hardcoded /home/kingb found in {fname}")
             self.assertNotIn("CccWVy6URQiMYS", text, f"Hardcoded fallback secret found in {fname}")
@@ -818,6 +818,31 @@ class TestAimMcpSecurity(unittest.TestCase):
         self.assertIn("pip install -r requirements.txt", wf_text)
         self.assertIn("python -m unittest discover -s tests -v", wf_text)
         self.assertIn('".env"', wf_text)
+
+    def test_issue_10_readme_and_env_example_document_transports_and_all_16_tools(self) -> None:
+        readme_path = MCP_ROOT / "README.md"
+        env_ex_path = MCP_ROOT / ".env.example"
+        self.assertTrue(readme_path.is_file(), "Missing README.md")
+        self.assertTrue(env_ex_path.is_file(), "Missing .env.example")
+
+        readme = readme_path.read_text(encoding="utf-8")
+        env_ex = env_ex_path.read_text(encoding="utf-8")
+
+        for endpoint in ("/mcp", "/sse", "/messages", "/health"):
+            self.assertIn(endpoint, readme)
+
+        tools = asyncio.run(server.list_tools())
+        self.assertEqual(len(tools), 16)
+        for tool in tools:
+            self.assertIn(f"`{tool.name}`", readme, f"README.md missing tool `{tool.name}`")
+
+        for env_key in (
+            "AIM_GATEWAY_SIGNING_SECRET",
+            "AIM_MCP_PORT",
+            "AIM_MCP_SQL_TIMEOUT_SEC",
+        ):
+            self.assertIn(env_key, readme)
+            self.assertIn(env_key, env_ex)
 
 
 if __name__ == "__main__":
