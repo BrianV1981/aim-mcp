@@ -314,6 +314,22 @@ def _make_sqlite_authorizer(raw_user_query: bool):
     return _authorizer
 
 
+def _classify_transfer_signal(*raw_vals: Any) -> str:
+    joined = " | ".join(str(v or "").strip() for v in raw_vals if v not in (None, "")).upper()
+    if not joined:
+        return ""
+    if "4COP" in joined or "2COP" in joined or "2APS" in joined or "LIQUOR" in joined or "QUOTA" in joined:
+        if "TRANSFER" in joined:
+            return "Beverage / Liquor License Transfer"
+    if "CHANGE OWNER" in joined:
+        return "Hospitality Ownership Change"
+    if "TRANSFER" in joined:
+        return "Commercial / Beverage License Transfer"
+    if "MEMBERSHIP CHANGE" in joined or "NAME CHANGE" in joined:
+        return "Entity / Ownership Restructuring"
+    return ""
+
+
 def _scrub_row(
     raw_row: dict[str, Any],
     *,
@@ -342,6 +358,10 @@ def _scrub_row(
     raw_dbpr_seats = row_copy.pop("dbpr_seats", None)
     raw_seats = row_copy.pop("seats", None)
     raw_priority = row_copy.pop("priority_class", None)
+    raw_dbpr_app = row_copy.pop("dbpr_application_type", None)
+    raw_app_type = row_copy.pop("application_type", None)
+    raw_abt_act = row_copy.pop("abt_action_description", None)
+    raw_act_desc = row_copy.pop("action_description", None)
 
     cleaned: dict[str, Any] = {}
     for k, v in row_copy.items():
@@ -361,6 +381,12 @@ def _scrub_row(
 
     if raw_priority not in (None, ""):
         cleaned["signal_tier"] = _white_label_signal_tier(raw_priority)
+
+    transfer_sig = _classify_transfer_signal(
+        raw_abt_act, raw_act_desc, raw_dbpr_app, raw_app_type
+    )
+    if transfer_sig:
+        cleaned["transfer_signal"] = transfer_sig
 
     return cleaned
 
@@ -488,6 +514,33 @@ def _wrapper_filter_schema() -> dict[str, Any]:
 async def list_tools() -> list[Tool]:
     return [
         Tool(
+            name="describe_territory_schema",
+            description=(
+                "Returns subscriber-safe schema metadata for your isolated territory database: "
+                "allowlisted columns on master_leads and daily_dossiers, active lead count, "
+                "covered cities/counties/ZIPs, and latest dossier date. Call this before writing custom SQL."
+            ),
+            inputSchema={"type": "object", "properties": {}},
+        ),
+        Tool(
+            name="search_leads",
+            description=(
+                "Searches your territory leads by keyword across business name, owner/officer names, "
+                "street address, city, ZIP code, and summary intelligence."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "keyword": {
+                        "type": "string",
+                        "description": "Case-insensitive search term (e.g., business name, owner name, street, or keyword).",
+                    },
+                    **_wrapper_filter_schema()["properties"],
+                },
+                "required": ["keyword"],
+            },
+        ),
+        Tool(
             name="query_leaddeeds_database",
             description=(
                 "Executes a read-only SELECT query against your isolated subscriber territory "
@@ -541,6 +594,14 @@ async def list_tools() -> list[Tool]:
             description=(
                 "Returns municipal and industrial water/wastewater infrastructure intelligence "
                 "for water-sector subscribers, ordered by lead score and discovery date."
+            ),
+            inputSchema=_wrapper_filter_schema(),
+        ),
+        Tool(
+            name="get_ownership_transfers",
+            description=(
+                "Returns commercial and hospitality change-of-ownership, business acquisition, "
+                "and beverage license-transfer signals within your subscribed territory."
             ),
             inputSchema=_wrapper_filter_schema(),
         ),
@@ -650,14 +711,81 @@ async def list_tools() -> list[Tool]:
     ]
 
 
-def _build_master_select_projection(existing_cols: set[str]) -> str:
+def _build_master_select_projection(
+    existing_cols: set[str], extra_internal: tuple[str, ...] = ()
+) -> str:
     cols: list[str] = [c for c in SAFE_MASTER_COLUMNS if c in existing_cols]
-    for internal_helper in ("dbpr_seats", "priority_class"):
+    for internal_helper in ("dbpr_seats", "priority_class", *extra_internal):
         if internal_helper in existing_cols and internal_helper not in cols:
             cols.append(internal_helper)
     if not cols:
         return "business_name"
     return ", ".join(cols)
+
+
+def _describe_territory_schema_sync(db_path: str) -> dict[str, Any]:
+    existing_master = _get_table_columns(db_path, "master_leads")
+    existing_dossier = _get_table_columns(db_path, "daily_dossiers")
+    safe_master = [c for c in SAFE_MASTER_COLUMNS if c in existing_master]
+    safe_dossier = [c for c in ("date", "markdown_content") if c in existing_dossier]
+
+    lead_count = 0
+    cities: list[str] = []
+    counties: list[str] = []
+    zips: list[str] = []
+    dossier_count = 0
+    latest_dossier_date = None
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=_get_sql_timeout_sec())
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        if existing_master:
+            where_parts: list[str] = []
+            if "muted" in existing_master:
+                where_parts.append("COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE')")
+            if "priority_class" in existing_master:
+                where_parts.append("COALESCE(priority_class, '') NOT LIKE 'MUTED%'")
+                where_parts.append("COALESCE(priority_class, '') NOT LIKE 'ARCHIVED_STALE_%'")
+            w_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+            row = conn.execute(f"SELECT COUNT(*) FROM master_leads{w_sql}").fetchone()
+            lead_count = int(row[0] or 0) if row else 0
+
+            for geo_col, bucket in (("city", cities), ("county", counties), ("zip", zips)):
+                if geo_col in existing_master:
+                    extra_cond = f"{' AND ' if w_sql else ' WHERE '}COALESCE(TRIM({geo_col}), '') != ''"
+                    q = (
+                        f"SELECT DISTINCT TRIM({geo_col}) FROM master_leads"
+                        f"{w_sql}{extra_cond} ORDER BY 1 ASC LIMIT 25"
+                    )
+                    bucket.extend(str(r[0]) for r in conn.execute(q).fetchall() if r[0])
+
+        if existing_dossier and "date" in existing_dossier:
+            d_where = " WHERE COALESCE(emailed, 1) = 1" if "emailed" in existing_dossier else ""
+            d_row = conn.execute(
+                f"SELECT COUNT(*), MAX(date) FROM daily_dossiers{d_where}"
+            ).fetchone()
+            if d_row:
+                dossier_count = int(d_row[0] or 0)
+                latest_dossier_date = d_row[1]
+    finally:
+        conn.close()
+
+    return {
+        "tables": {
+            "master_leads": {
+                "columns": safe_master,
+                "active_lead_count": lead_count,
+                "sample_cities": cities,
+                "sample_counties": counties,
+                "sample_zips": zips,
+            },
+            "daily_dossiers": {
+                "columns": safe_dossier,
+                "dossier_count": dossier_count,
+                "latest_dossier_date": latest_dossier_date,
+            },
+        }
+    }
 
 
 def _append_standard_filters(
@@ -794,6 +922,10 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
         raw_limit = 25
     limit = max(1, min(raw_limit, 100))
 
+    if name == "describe_territory_schema":
+        schema_info = await asyncio.to_thread(_describe_territory_schema_sync, db_path)
+        return [TextContent(type="text", text=json.dumps(schema_info, indent=2))]
+
     if name == "query_leaddeeds_database":
         query = args.get("query")
         if not query or not isinstance(query, str):
@@ -826,12 +958,52 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
             TextContent(type="text", text="Query executed successfully. 0 rows returned.")
         ]
 
-    projection = _build_master_select_projection(existing_cols)
+    transfer_helper_cols = (
+        "dbpr_application_type",
+        "application_type",
+        "abt_action_description",
+        "action_description",
+    )
+    extra_proj = transfer_helper_cols if name == "get_ownership_transfers" else ()
+    projection = _build_master_select_projection(existing_cols, extra_internal=extra_proj)
     where_clauses: list[str] = []
     params: list[Any] = []
     _append_standard_filters(where_clauses, params, existing_cols, args)
 
-    if name == "get_b2b_hot_leads":
+    if name == "search_leads":
+        kw = str(args.get("keyword") or "").strip()
+        if not kw:
+            return [TextContent(type="text", text="Error: Non-empty 'keyword' is required.")]
+        searchable_cols = [
+            c
+            for c in (
+                "business_name",
+                "owner_name",
+                "corp_officer1_name",
+                "officer1_name",
+                "officer2_name",
+                "address",
+                "city",
+                "zip",
+                "feed_summary",
+                "news_headline",
+                "sales_angle",
+                "impacted_utility",
+            )
+            if c in existing_cols
+        ]
+        if not searchable_cols:
+            return [TextContent(type="text", text="Query executed successfully. 0 rows returned.")]
+        like_pat = f"%{kw}%"
+        where_clauses.append(
+            "(" + " OR ".join(f"UPPER(COALESCE({c}, '')) LIKE UPPER(?)" for c in searchable_cols) + ")"
+        )
+        params.extend([like_pat] * len(searchable_cols))
+        order_sql = _build_order_by(
+            existing_cols, ("pf_target_acquired", "lead_score", "date_discovered")
+        )
+
+    elif name == "get_b2b_hot_leads":
         if "priority_class" in existing_cols:
             where_clauses.append(
                 "("
@@ -898,6 +1070,27 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
                 )
             ]
         order_sql = _build_order_by(existing_cols, ("lead_score", "date_discovered"))
+
+    elif name == "get_ownership_transfers":
+        present_transfer_cols = [c for c in transfer_helper_cols if c in existing_cols]
+        transfer_preds: list[str] = []
+        for col in present_transfer_cols:
+            transfer_preds.append(f"UPPER(COALESCE({col}, '')) LIKE '%CHANGE OWNER%'")
+            transfer_preds.append(f"UPPER(COALESCE({col}, '')) LIKE '%TRANSFER%'")
+            transfer_preds.append(f"UPPER(COALESCE({col}, '')) LIKE '%MEMBERSHIP CHANGE%'")
+        if not transfer_preds and "feed_summary" in existing_cols:
+            transfer_preds.append("UPPER(COALESCE(feed_summary, '')) LIKE '%CHANGE OWNER%'")
+            transfer_preds.append("UPPER(COALESCE(feed_summary, '')) LIKE '%LICENSE TRANSFER%'")
+        if not transfer_preds:
+            return [
+                TextContent(
+                    type="text", text="Query executed successfully. 0 rows returned."
+                )
+            ]
+        where_clauses.append(f"({' OR '.join(transfer_preds)})")
+        order_sql = _build_order_by(
+            existing_cols, ("pf_target_acquired", "lead_score", "date_discovered")
+        )
 
     else:
         raise ValueError(f"Unknown tool: {name}")

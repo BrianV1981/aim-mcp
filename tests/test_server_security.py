@@ -240,12 +240,15 @@ class TestAimMcpSecurity(unittest.TestCase):
         self.assertEqual(
             names,
             {
+                "describe_territory_schema",
+                "search_leads",
                 "query_leaddeeds_database",
                 "get_b2b_hot_leads",
                 "get_startups",
                 "get_direct_contacts",
                 "get_available_properties",
                 "get_water_utility_leads",
+                "get_ownership_transfers",
                 "get_recent_dossiers",
                 "create_ticket",
                 "list_tickets",
@@ -549,6 +552,164 @@ class TestAimMcpSecurity(unittest.TestCase):
                 self.assertLess(elapsed, 0.75)
                 self.assertGreaterEqual(ticks, 3, "Event loop was blocked during SQLite query")
                 self.assertIn("exceeded", res[0].text.lower())
+
+        asyncio.run(_run())
+
+    def test_issue_7_schema_search_and_ownership_transfers_white_labeled(self) -> None:
+        xfer_ws = self.workspaces_dir / "agent-xfer_example_com" / "shared_database"
+        xfer_ws.mkdir(parents=True, exist_ok=True)
+        xfer_db = xfer_ws / "joshua.db"
+        conn = sqlite3.connect(str(xfer_db))
+        conn.execute(
+            """
+            CREATE TABLE master_leads (
+                business_name TEXT,
+                address TEXT,
+                city TEXT,
+                zip TEXT,
+                county TEXT,
+                owner_name TEXT,
+                contact_phone TEXT,
+                priority_class TEXT,
+                pf_target_acquired INTEGER,
+                dbpr_application_type TEXT,
+                abt_action_description TEXT,
+                dbpr_license_number TEXT,
+                abt_license_number TEXT,
+                muted TEXT,
+                date_discovered TEXT
+            )
+            """
+        )
+        conn.executemany(
+            "INSERT INTO master_leads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "HARBOR GRILLE ACQUISITION LLC",
+                    "500 BAYSHORE BLVD",
+                    "TAMPA",
+                    "33606",
+                    "Hillsborough",
+                    "Marco Buyer",
+                    "813-555-2020",
+                    "MULTI_HIT: DBPR+ABT",
+                    1,
+                    "Approve Change Owner Request",
+                    "",
+                    "SEA9999999",
+                    "",
+                    "0",
+                    "2026-11-20",
+                ),
+                (
+                    "SUNSET LOUNGE SPIRITS LLC",
+                    "1200 GULF BLVD",
+                    "CLEARWATER",
+                    "33767",
+                    "Pinellas",
+                    "Elena Spirits",
+                    "727-555-3030",
+                    "SINGLE_HIT: ABT",
+                    1,
+                    "",
+                    "TEMP Request 4COP License Transfer",
+                    "",
+                    "BEV6210000",
+                    "0",
+                    "2026-11-21",
+                ),
+                (
+                    "NEW BUILD BAKERY",
+                    "200 CENTRAL AVE",
+                    "ST PETERSBURG",
+                    "33701",
+                    "Pinellas",
+                    "Sam Baker",
+                    "727-555-4040",
+                    "SINGLE_HIT: DBPR",
+                    0,
+                    "1034/Plan Review and Initial (COMBO SEAT)",
+                    "",
+                    "SEA1111111",
+                    "",
+                    "0",
+                    "2026-11-19",
+                ),
+                (
+                    "MUTED TRANSFER CO",
+                    "1 HIDDEN LN",
+                    "TAMPA",
+                    "33602",
+                    "Hillsborough",
+                    "Hidden",
+                    "",
+                    "SINGLE_HIT: ABT",
+                    0,
+                    "Approve Change Owner Request",
+                    "TEMP Request 4COP License Transfer",
+                    "SEA000",
+                    "BEV000",
+                    "1",
+                    "2026-11-22",
+                ),
+            ],
+        )
+        conn.execute("CREATE TABLE daily_dossiers (date TEXT, emailed INTEGER, markdown_content TEXT)")
+        conn.execute("INSERT INTO daily_dossiers VALUES ('2026-11-21', 1, '# Brief')")
+        conn.commit()
+        conn.close()
+
+        async def _run() -> None:
+            server.operator_email_var.set("xfer@example.com")
+            with mock.patch.dict(
+                os.environ,
+                {"AGENT_WORKSPACES_DIR": str(self.workspaces_dir)},
+                clear=False,
+            ):
+                # 1. describe_territory_schema exposes only SAFE_MASTER_COLUMNS + accurate counts
+                schema_raw = (await server.call_tool("describe_territory_schema", {}))[0].text
+                schema = json.loads(schema_raw)
+                m_info = schema["tables"]["master_leads"]
+                self.assertEqual(m_info["active_lead_count"], 3)
+                self.assertIn("business_name", m_info["columns"])
+                for secret_col in (
+                    "dbpr_application_type",
+                    "abt_action_description",
+                    "dbpr_license_number",
+                    "abt_license_number",
+                    "priority_class",
+                    "pf_target_acquired",
+                ):
+                    self.assertNotIn(secret_col, m_info["columns"])
+                self.assertEqual(schema["tables"]["daily_dossiers"]["latest_dossier_date"], "2026-11-21")
+
+                # 2. search_leads matches principal/business name and excludes muted
+                srch_raw = (await server.call_tool("search_leads", {"keyword": "Elena Spirits"}))[0].text
+                srch_rows = json.loads(srch_raw)
+                self.assertEqual(len(srch_rows), 1)
+                self.assertEqual(srch_rows[0]["business_name"], "SUNSET LOUNGE SPIRITS LLC")
+
+                # 3. get_ownership_transfers returns only the 2 unmuted transfer rows with white-labeled transfer_signal
+                xf_raw = (await server.call_tool("get_ownership_transfers", {}))[0].text
+                xf_rows = json.loads(xf_raw)
+                self.assertEqual(len(xf_rows), 2)
+                by_biz = {r["business_name"]: r for r in xf_rows}
+                self.assertEqual(
+                    by_biz["SUNSET LOUNGE SPIRITS LLC"]["transfer_signal"],
+                    "Beverage / Liquor License Transfer",
+                )
+                self.assertEqual(
+                    by_biz["HARBOR GRILLE ACQUISITION LLC"]["transfer_signal"],
+                    "Hospitality Ownership Change",
+                )
+                for banned in (
+                    "SEA9999999",
+                    "BEV6210000",
+                    "dbpr_application_type",
+                    "abt_action_description",
+                    "4COP",
+                ):
+                    self.assertNotIn(banned, xf_raw)
 
         asyncio.run(_run())
 
