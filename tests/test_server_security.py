@@ -806,7 +806,18 @@ class TestAimMcpSecurity(unittest.TestCase):
                         self.assertIn("BAYFRONT BISTRO", call_res.text)
                         self.assertNotIn("MINIMAL CAFE", call_res.text)
 
+                        del_res = await client.delete("/mcp", headers=sess_headers)
+                        self.assertIn(del_res.status_code, (200, 202, 204))
+
         asyncio.run(_run())
+
+    def test_issue_9_github_actions_workflow_and_gitignore_hygiene(self) -> None:
+        wf_path = MCP_ROOT / ".github" / "workflows" / "test.yml"
+        self.assertTrue(wf_path.is_file(), "Missing .github/workflows/test.yml")
+        wf_text = wf_path.read_text(encoding="utf-8")
+        self.assertIn("pip install -r requirements.txt", wf_text)
+        self.assertIn("python -m unittest discover -s tests -v", wf_text)
+        self.assertIn('".env"', wf_text)
 
 
 if __name__ == "__main__":
