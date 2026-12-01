@@ -433,6 +433,26 @@ def _execute_sql(
         master_cols = {c.lower() for c in _get_table_columns(db_path, "master_leads")}
         disallowed_physical_cols = master_cols - SAFE_MASTER_COLUMNS_SET
 
+        if (
+            raw_user_query
+            and not is_dossier
+            and "muted" in master_cols
+            and re.search(r"\bmaster_leads\b", query, re.IGNORECASE)
+            and "main.master_leads" not in query.lower()
+        ):
+            cte_body = (
+                "master_leads AS (SELECT * FROM main.master_leads "
+                "WHERE COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE'))"
+            )
+            m_rec = re.match(r"^(\s*WITH\s+RECURSIVE\s+)", query, re.IGNORECASE)
+            m_with = re.match(r"^(\s*WITH\s+)", query, re.IGNORECASE)
+            if m_rec:
+                query = f"{m_rec.group(1)}{cte_body}, {query[m_rec.end():]}"
+            elif m_with:
+                query = f"{m_with.group(1)}{cte_body}, {query[m_with.end():]}"
+            else:
+                query = f"WITH {cte_body} {query}"
+
         deadline = time.monotonic() + timeout_sec
 
         def _progress_guard() -> int:
