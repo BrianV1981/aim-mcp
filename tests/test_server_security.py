@@ -193,19 +193,20 @@ class TestAimMcpSecurity(unittest.TestCase):
         )[0].text
         self.assertIn("Error", schema_res)
 
-        # 4. Aliasing banned recipe/license columns must return NULL (never raw values)
+        # 4. Aliasing internal system/PeopleFinder columns must return NULL, while #586 public-record columns succeed
         alias_res = server._execute_sql(
             str(db_path),
-            "SELECT business_name, dbpr_license_number AS leaked_lic, source_provenance AS leaked_src FROM master_leads WHERE muted = '0'",
+            "SELECT business_name, dbpr_license_number, source_provenance, matched_pattern AS leaked_pat, pf_target_acquired AS leaked_pf FROM master_leads WHERE muted = '0'",
             raw_user_query=True,
         )[0].text
         rows = json.loads(alias_res)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["business_name"], "BAYFRONT BISTRO")
-        self.assertIsNone(rows[0].get("leaked_lic"))
-        self.assertIsNone(rows[0].get("leaked_src"))
-        self.assertNotIn("SEA6212345", alias_res)
-        self.assertNotIn("dbpr_hr_plan_review", alias_res)
+        self.assertEqual(rows[0]["dbpr_license_number"], "SEA6212345")
+        self.assertEqual(rows[0]["source_provenance"], "dbpr_hr_plan_review+sunbiz_corp")
+        self.assertIsNone(rows[0].get("leaked_pat"))
+        self.assertIsNone(rows[0].get("leaked_pf"))
+        self.assertNotIn("1034_PLAN_REVIEW", alias_res)
 
         # 5. Multi-statement SQL must be rejected
         multi_res = server._execute_sql(
@@ -215,7 +216,7 @@ class TestAimMcpSecurity(unittest.TestCase):
         )[0].text
         self.assertIn("Error", multi_res)
 
-        # 6. SELECT * strips physical internal column keys while SELECT COUNT(*) succeeds
+        # 6. SELECT * exposes #586 public-record columns while stripping internal system column keys
         star_res = server._execute_sql(
             str(db_path),
             "SELECT * FROM master_leads WHERE muted = '0'",
@@ -223,9 +224,12 @@ class TestAimMcpSecurity(unittest.TestCase):
         )[0].text
         star_rows = json.loads(star_res)
         self.assertEqual(star_rows[0]["business_name"], "BAYFRONT BISTRO")
-        self.assertNotIn("dbpr_license_number", star_rows[0])
-        self.assertNotIn("source_provenance", star_rows[0])
-        self.assertNotIn("priority_class", star_rows[0])
+        self.assertEqual(star_rows[0]["dbpr_license_number"], "SEA6212345")
+        self.assertEqual(star_rows[0]["source_provenance"], "dbpr_hr_plan_review+sunbiz_corp")
+        self.assertEqual(star_rows[0]["priority_class"], "MULTI_HIT: DBPR+CORP")
+        self.assertNotIn("matched_pattern", star_rows[0])
+        self.assertNotIn("pf_target_acquired", star_rows[0])
+        self.assertNotIn("muted", star_rows[0])
 
         count_res = server._execute_sql(
             str(db_path),
@@ -259,10 +263,11 @@ class TestAimMcpSecurity(unittest.TestCase):
             },
         )
         blob = " ".join(f"{t.name} {t.description}" for t in tools).lower()
-        for secret_term in ("loopnet", "dbpr", "sunbiz", "multi_hit", "single_hit", "pf_target_acquired"):
+        for secret_term in ("pf_target_acquired", "operator_email", "matched_pattern"):
             self.assertNotIn(secret_term, blob)
+        self.assertFalse(hasattr(server, "_white_label_signal_tier"))
 
-    def test_semantic_wrappers_scrub_recipe_and_handle_16col_schema(self) -> None:
+    def test_semantic_wrappers_expose_provenance_and_handle_16col_schema(self) -> None:
         self._create_commercial_db("alice_example_com")
         self._create_minimal_16col_db("min_example_com")
 
@@ -279,17 +284,18 @@ class TestAimMcpSecurity(unittest.TestCase):
                 self.assertEqual(len(rows), 1)
                 self.assertEqual(rows[0]["business_name"], "BAYFRONT BISTRO")
                 self.assertEqual(rows[0]["seating_capacity"], "120")
-                self.assertIn("signal_tier", rows[0])
-                # Recipe & lookup-key columns must be stripped
+                self.assertEqual(rows[0]["dbpr_seats"], "120")
+                self.assertEqual(rows[0]["priority_class"], "MULTI_HIT: DBPR+CORP")
+                self.assertEqual(rows[0]["signal_tier"], "MULTI_HIT: DBPR+CORP")
+                self.assertEqual(rows[0]["dbpr_license_number"], "SEA6212345")
+                self.assertEqual(rows[0]["fic_document_number"], "G26000012345")
+                self.assertEqual(rows[0]["source_provenance"], "dbpr_hr_plan_review+sunbiz_corp")
+                # True internal system flags remain hidden
                 for banned in (
-                    "MULTI_HIT: DBPR+CORP",
-                    "dbpr_license_number",
-                    "SEA6212345",
-                    "fic_document_number",
-                    "G26000012345",
-                    "source_provenance",
                     "pf_target_acquired",
-                    "dbpr_seats",
+                    "matched_pattern",
+                    "1034_PLAN_REVIEW",
+                    "MUTED GHOST LLC",
                 ):
                     self.assertNotIn(banned, hot_text)
 
@@ -666,20 +672,21 @@ class TestAimMcpSecurity(unittest.TestCase):
                 {"AGENT_WORKSPACES_DIR": str(self.workspaces_dir)},
                 clear=False,
             ):
-                # 1. describe_territory_schema exposes only SAFE_MASTER_COLUMNS + accurate counts
+                # 1. describe_territory_schema exposes full SAFE_MASTER_COLUMNS (#586) while hiding internal flags
                 schema_raw = (await server.call_tool("describe_territory_schema", {}))[0].text
                 schema = json.loads(schema_raw)
                 m_info = schema["tables"]["master_leads"]
                 self.assertEqual(m_info["active_lead_count"], 3)
-                self.assertIn("business_name", m_info["columns"])
-                for secret_col in (
+                for exposed_col in (
+                    "business_name",
+                    "priority_class",
                     "dbpr_application_type",
                     "abt_action_description",
                     "dbpr_license_number",
                     "abt_license_number",
-                    "priority_class",
-                    "pf_target_acquired",
                 ):
+                    self.assertIn(exposed_col, m_info["columns"])
+                for secret_col in ("pf_target_acquired", "muted"):
                     self.assertNotIn(secret_col, m_info["columns"])
                 self.assertEqual(schema["tables"]["daily_dossiers"]["latest_dossier_date"], "2026-11-21")
 
@@ -689,7 +696,7 @@ class TestAimMcpSecurity(unittest.TestCase):
                 self.assertEqual(len(srch_rows), 1)
                 self.assertEqual(srch_rows[0]["business_name"], "SUNSET LOUNGE SPIRITS LLC")
 
-                # 3. get_ownership_transfers returns only the 2 unmuted transfer rows with white-labeled transfer_signal
+                # 3. get_ownership_transfers returns only the 2 unmuted transfer rows with full license & transfer details
                 xf_raw = (await server.call_tool("get_ownership_transfers", {}))[0].text
                 xf_rows = json.loads(xf_raw)
                 self.assertEqual(len(xf_rows), 2)
@@ -698,18 +705,14 @@ class TestAimMcpSecurity(unittest.TestCase):
                     by_biz["SUNSET LOUNGE SPIRITS LLC"]["transfer_signal"],
                     "Beverage / Liquor License Transfer",
                 )
+                self.assertEqual(by_biz["SUNSET LOUNGE SPIRITS LLC"]["abt_license_number"], "BEV6210000")
                 self.assertEqual(
                     by_biz["HARBOR GRILLE ACQUISITION LLC"]["transfer_signal"],
                     "Hospitality Ownership Change",
                 )
-                for banned in (
-                    "SEA9999999",
-                    "BEV6210000",
-                    "dbpr_application_type",
-                    "abt_action_description",
-                    "4COP",
-                ):
-                    self.assertNotIn(banned, xf_raw)
+                self.assertEqual(by_biz["HARBOR GRILLE ACQUISITION LLC"]["dbpr_license_number"], "SEA9999999")
+                self.assertNotIn("MUTED TRANSFER CO", xf_raw)
+                self.assertNotIn("pf_target_acquired", xf_raw)
 
         asyncio.run(_run())
 

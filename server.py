@@ -75,17 +75,35 @@ operator_email_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "operator_email", default=None
 )
 
-# Positive subscriber-safe column allowlist (Black-Box IP protection).
-# Internal scraper provenance, license/filing IDs, parcel/NAL columns, PeopleFinder
-# state, and raw priority_class enums are never exposed.
+# Positive subscriber column allowlist (#586: full public-record module, permit,
+# license, corporate, UCC, LoopNet, and News transparency; internal system columns
+# like muted, operator_email, pf_*, audit_*, and matched_pattern remain hidden).
 SAFE_MASTER_COLUMNS: tuple[str, ...] = (
+    # Identity & Geography
     "business_name",
+    "entity_name",
     "address",
+    "canonical_address",
     "mailing_address",
     "city",
     "state",
     "zip",
     "county",
+    "entity_key",
+    # Module & Provenance
+    "contract_name",
+    "source",
+    "source_feed",
+    "source_provenance",
+    "priority_class",
+    "total_signals",
+    "signal_type",
+    "status",
+    "entity_source",
+    "co_tenant_count",
+    "is_shared_address",
+    "last_signal_increase_date",
+    # Principals, Contacts & Socials
     "owner_name",
     "owner_title",
     "contact_role",
@@ -95,6 +113,9 @@ SAFE_MASTER_COLUMNS: tuple[str, ...] = (
     "officer1_title",
     "officer2_name",
     "secondary_contacts",
+    "candidate_contacts",
+    "owner_profile",
+    "bio_url",
     "contact_phone",
     "primary_phone",
     "secondary_phone",
@@ -103,17 +124,112 @@ SAFE_MASTER_COLUMNS: tuple[str, ...] = (
     "email",
     "website_url",
     "website",
+    "website_status",
     "linkedin_url",
     "facebook_url",
     "instagram_url",
     "yelp_url",
-    "anticipated_opening",
-    "feed_summary",
+    "tiktok_url",
+    "signal_date_owner_contact",
+    # Permits
+    "recent_permit",
+    "permits_permit_number",
+    "permits_type",
+    "permits_description",
+    "permits_est_cost",
+    "permits_contractor",
+    "signal_date_permits",
+    "issue_date",
+    "permit_number",
+    "permit_type",
+    "description",
+    "estimated_cost",
+    "contractor",
+    "permit_status",
+    "permit_segment",
+    "permit_dedupe_key",
+    # DBPR / ABT / FIC / CORP / UCC / LoopNet / News
+    "dbpr_match",
+    "dbpr_license_number",
+    "dbpr_license_type",
+    "dbpr_application_type",
+    "dbpr_rank",
+    "dbpr_primary_status",
+    "dbpr_secondary_status",
+    "dbpr_seats",
+    "signal_date_dbpr",
+    "license_number",
+    "licensee_name",
+    "application_number",
+    "application_type",
+    "approval_date",
+    "abt_match",
+    "abt_license_number",
+    "abt_license_type",
+    "abt_series",
+    "abt_series_class",
+    "abt_action_code",
+    "abt_action_description",
+    "signal_date_abt",
+    "series",
+    "series_class",
+    "action_code",
+    "action_description",
+    "activity_date",
+    "sunbiz_fic_match",
+    "fic_document_number",
+    "fic_event_type",
+    "fic_status",
+    "fic_dor_use_code",
+    "fic_dor_description",
+    "fic_structure_type",
+    "signal_date_fic",
+    "corp_match",
+    "corp_doc_number",
+    "corp_filing_type",
+    "corp_status",
+    "corp_ra_name",
+    "signal_date_corp",
+    "document_number",
+    "filing_type",
+    "file_date",
+    "ra_name",
+    "registered_agent_name",
+    "ucc_match",
+    "ucc_filing_number",
+    "ucc_secured_party",
+    "ucc_debtor_name",
+    "ucc_collateral",
+    "ucc_filing_status",
+    "signal_date_ucc",
+    "active_on_loopnet",
+    "recently_removed",
+    "loopnet_property_type",
+    "loopnet_submarket",
+    "loopnet_asking_rate",
+    "loopnet_square_footage",
+    "broker_name",
+    "agent_name",
+    "first_seen",
+    "last_seen",
+    "removed_date",
+    "url",
+    "signal_date_loopnet",
+    "news_match",
+    "news_source",
     "news_headline",
     "news_url",
+    "news_address_quality",
+    "signal_date_news",
+    # Property, Water & Scoring Metadata
+    "anticipated_opening",
+    "feed_summary",
     "seats",
     "price",
     "property_type",
+    "dor_use_code",
+    "dor_description",
+    "lnd_sqfoot",
     "sales_angle",
     "consultant_pitch",
     "capacity_mgd",
@@ -267,23 +383,6 @@ def _get_table_columns(db_path: str, table_name: str) -> set[str]:
         conn.close()
 
 
-def _white_label_signal_tier(raw_priority: Any) -> str:
-    val = str(raw_priority or "").strip().upper()
-    if not val:
-        return "Verified Territory Signal"
-    if val == "AVAILABLE_PROPERTY" or val == "WATCH_LOOPNET_ONLY":
-        return "Available Commercial Property"
-    if val.startswith(("SUPER_HOT", "MULTI_HIT", "HOT_")):
-        return "Priority Multi-Signal Convergence"
-    if val.startswith("EXPANSION"):
-        return "Verified Expansion Signal"
-    if val.startswith("SINGLE_HIT") or val == "NEWS_RADAR":
-        return "Verified Early-Stage Signal"
-    if val.startswith(("WARM_", "WATCH")):
-        return "Monitored Commercial Filing"
-    return "Verified Territory Signal"
-
-
 def _make_sqlite_authorizer(raw_user_query: bool):
     def _authorizer(
         action: int,
@@ -355,24 +454,18 @@ def _scrub_row(
             out[k] = v
         return out
 
-    # Semantic wrapper output: map white-labeled fields and strip empty/internal noise.
-    row_copy = dict(raw_row)
-    raw_dbpr_seats = row_copy.pop("dbpr_seats", None)
-    raw_seats = row_copy.pop("seats", None)
-    raw_priority = row_copy.pop("priority_class", None)
-    raw_dbpr_app = row_copy.pop("dbpr_application_type", None)
-    raw_app_type = row_copy.pop("application_type", None)
-    raw_abt_act = row_copy.pop("abt_action_description", None)
-    raw_act_desc = row_copy.pop("action_description", None)
-
+    # Semantic wrapper output (#586): preserve full raw SAFE_MASTER_COLUMNS fields
+    # (including priority_class, dbpr_*, abt_*, permits_*, source_provenance) directly.
     cleaned: dict[str, Any] = {}
-    for k, v in row_copy.items():
+    for k, v in raw_row.items():
         if k.lower() not in SAFE_MASTER_COLUMNS_SET:
             continue
         if v is None or v == "":
             continue
         cleaned[k] = v
 
+    raw_seats = raw_row.get("seats")
+    raw_dbpr_seats = raw_row.get("dbpr_seats")
     seating = (
         str(raw_seats).strip()
         if raw_seats not in (None, "")
@@ -381,11 +474,15 @@ def _scrub_row(
     if seating:
         cleaned["seating_capacity"] = seating
 
+    raw_priority = raw_row.get("priority_class")
     if raw_priority not in (None, ""):
-        cleaned["signal_tier"] = _white_label_signal_tier(raw_priority)
+        cleaned["signal_tier"] = str(raw_priority).strip()
 
     transfer_sig = _classify_transfer_signal(
-        raw_abt_act, raw_act_desc, raw_dbpr_app, raw_app_type
+        raw_row.get("abt_action_description"),
+        raw_row.get("action_description"),
+        raw_row.get("dbpr_application_type"),
+        raw_row.get("application_type"),
     )
     if transfer_sig:
         cleaned["transfer_signal"] = transfer_sig
@@ -1027,6 +1124,17 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
                 "news_headline",
                 "sales_angle",
                 "impacted_utility",
+                "priority_class",
+                "source_provenance",
+                "permits_description",
+                "permits_type",
+                "permits_contractor",
+                "permits_permit_number",
+                "description",
+                "dbpr_application_type",
+                "abt_action_description",
+                "ucc_collateral",
+                "ucc_secured_party",
             )
             if c in existing_cols
         ]
