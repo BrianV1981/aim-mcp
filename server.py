@@ -415,6 +415,25 @@ def _make_sqlite_authorizer(raw_user_query: bool):
     return _authorizer
 
 
+_PRE_APPROVAL_XFER_RE = re.compile(
+    r"(?:\btemp(?:orary)?\s+request\b[^|;\n]*\btransfer\b|"
+    r"\brequest\b[^|;\n]*\b(?:license\s+)?transfer\b|"
+    r"\bverify\s+transfer\s+request\b)",
+    re.IGNORECASE,
+)
+_POST_APPROVAL_XFER_RE = re.compile(
+    r"\b(?:approve\s+(?:transfer|change\s+owner)|application\s+approval|issue\s+permanent\s+license)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_pre_approval_transfer_signal(*raw_vals: Any) -> bool:
+    joined = " | ".join(str(v or "").strip() for v in raw_vals if v not in (None, ""))
+    if not joined or _POST_APPROVAL_XFER_RE.search(joined):
+        return False
+    return bool(_PRE_APPROVAL_XFER_RE.search(joined))
+
+
 def _classify_transfer_signal(*raw_vals: Any) -> str:
     joined = " | ".join(str(v or "").strip() for v in raw_vals if v not in (None, "")).upper()
     if not joined:
@@ -486,6 +505,16 @@ def _scrub_row(
     )
     if transfer_sig:
         cleaned["transfer_signal"] = transfer_sig
+        cleaned["transfer_stage"] = (
+            "PRE_APPROVAL"
+            if _is_pre_approval_transfer_signal(
+                raw_row.get("abt_action_description"),
+                raw_row.get("action_description"),
+                raw_row.get("dbpr_application_type"),
+                raw_row.get("application_type"),
+            )
+            else "POST_APPROVAL"
+        )
 
     return cleaned
 
@@ -720,9 +749,19 @@ async def list_tools() -> list[Tool]:
             name="get_ownership_transfers",
             description=(
                 "Returns commercial and hospitality change-of-ownership, business acquisition, "
-                "and beverage license-transfer signals within your subscribed territory."
+                "and beverage license-transfer signals within your subscribed territory "
+                "(pre-approval TEMP / Verify transfers ranked ahead of post-approval completions)."
             ),
-            inputSchema=_wrapper_filter_schema(),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    **_wrapper_filter_schema()["properties"],
+                    "pre_approval_only": {
+                        "type": "boolean",
+                        "description": "Optional: set true to return only pending pre-approval transfers (TEMP Request / Verify Transfer) prior to final state approval.",
+                    },
+                },
+            },
         ),
         Tool(
             name="get_recent_dossiers",
@@ -931,11 +970,19 @@ def _append_standard_filters(
         params.append(zip_val)
 
 
-def _build_order_by(existing_cols: set[str], preferred: tuple[str, ...]) -> str:
-    clauses: list[str] = []
+_NUMERIC_ORDER_COLS = frozenset({"lead_score", "pf_target_acquired", "total_signals"})
+
+
+def _build_order_by(existing_cols: set[str], preferred: tuple[str, ...], *, extra_prefix: str = "") -> str:
+    clauses: list[str] = [extra_prefix] if extra_prefix else []
     for col in preferred:
         if col in existing_cols:
-            clauses.append(f"{col} DESC")
+            if col in _NUMERIC_ORDER_COLS:
+                clauses.append(
+                    f"CAST(COALESCE(NULLIF(TRIM(CAST({col} AS TEXT)), ''), '0') AS REAL) DESC"
+                )
+            else:
+                clauses.append(f"{col} DESC")
     return f" ORDER BY {', '.join(clauses)}" if clauses else ""
 
 
@@ -1150,16 +1197,27 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
         )
 
     elif name == "get_b2b_hot_leads":
+        hot_preds: list[str] = []
         if "priority_class" in existing_cols:
-            where_clauses.append(
-                "("
-                "priority_class LIKE 'MULTI_HIT:%' OR "
-                "priority_class LIKE 'SINGLE_HIT:%' OR "
-                "priority_class LIKE 'SUPER_HOT_%' OR "
-                "priority_class LIKE 'HOT_%' OR "
-                "priority_class LIKE 'EXPANSION:%'"
-                ")"
+            hot_preds.extend(
+                [
+                    "priority_class LIKE 'MULTI_HIT:%'",
+                    "priority_class LIKE 'SINGLE_HIT:%'",
+                    "priority_class LIKE 'SUPER_HOT_%'",
+                    "priority_class LIKE 'HOT_%'",
+                    "priority_class LIKE 'EXPANSION:%'",
+                    "priority_class LIKE 'PRE_APPROVAL%'",
+                ]
             )
+        for abt_c in ("abt_action_description", "action_description"):
+            if abt_c in existing_cols:
+                hot_preds.append(
+                    f"(UPPER(COALESCE({abt_c}, '')) LIKE '%REQUEST%TRANSFER%' "
+                    f"AND UPPER(COALESCE({abt_c}, '')) NOT LIKE '%APPROVE TRANSFER%')"
+                )
+                hot_preds.append(f"UPPER(COALESCE({abt_c}, '')) LIKE '%VERIFY TRANSFER%'")
+        if hot_preds:
+            where_clauses.append(f"({' OR '.join(hot_preds)})")
         order_sql = _build_order_by(
             existing_cols, ("pf_target_acquired", "lead_score", "date_discovered")
         )
@@ -1219,12 +1277,25 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
 
     elif name == "get_ownership_transfers":
         present_transfer_cols = [c for c in transfer_helper_cols if c in existing_cols]
+        pre_only = bool(args.get("pre_approval_only"))
         transfer_preds: list[str] = []
+        pre_rank_exprs: list[str] = []
         for col in present_transfer_cols:
-            transfer_preds.append(f"UPPER(COALESCE({col}, '')) LIKE '%CHANGE OWNER%'")
-            transfer_preds.append(f"UPPER(COALESCE({col}, '')) LIKE '%TRANSFER%'")
-            transfer_preds.append(f"UPPER(COALESCE({col}, '')) LIKE '%MEMBERSHIP CHANGE%'")
-        if not transfer_preds and "feed_summary" in existing_cols:
+            pre_pred = (
+                f"((UPPER(COALESCE({col}, '')) LIKE '%REQUEST%TRANSFER%' "
+                f"OR UPPER(COALESCE({col}, '')) LIKE '%VERIFY TRANSFER%') "
+                f"AND UPPER(COALESCE({col}, '')) NOT LIKE '%APPROVE TRANSFER%' "
+                f"AND UPPER(COALESCE({col}, '')) NOT LIKE '%APPROVE CHANGE OWNER%' "
+                f"AND UPPER(COALESCE({col}, '')) NOT LIKE '%ISSUE PERMANENT%')"
+            )
+            pre_rank_exprs.append(pre_pred)
+            if pre_only:
+                transfer_preds.append(pre_pred)
+            else:
+                transfer_preds.append(f"UPPER(COALESCE({col}, '')) LIKE '%CHANGE OWNER%'")
+                transfer_preds.append(f"UPPER(COALESCE({col}, '')) LIKE '%TRANSFER%'")
+                transfer_preds.append(f"UPPER(COALESCE({col}, '')) LIKE '%MEMBERSHIP CHANGE%'")
+        if not transfer_preds and "feed_summary" in existing_cols and not pre_only:
             transfer_preds.append("UPPER(COALESCE(feed_summary, '')) LIKE '%CHANGE OWNER%'")
             transfer_preds.append("UPPER(COALESCE(feed_summary, '')) LIKE '%LICENSE TRANSFER%'")
         if not transfer_preds:
@@ -1234,8 +1305,15 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
                 )
             ]
         where_clauses.append(f"({' OR '.join(transfer_preds)})")
+        pre_case = (
+            f"CASE WHEN ({' OR '.join(pre_rank_exprs)}) THEN 1 ELSE 0 END DESC"
+            if pre_rank_exprs
+            else ""
+        )
         order_sql = _build_order_by(
-            existing_cols, ("pf_target_acquired", "lead_score", "date_discovered")
+            existing_cols,
+            ("pf_target_acquired", "lead_score", "date_discovered"),
+            extra_prefix=pre_case,
         )
 
     else:

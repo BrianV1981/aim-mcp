@@ -705,14 +705,30 @@ class TestAimMcpSecurity(unittest.TestCase):
                     by_biz["SUNSET LOUNGE SPIRITS LLC"]["transfer_signal"],
                     "Beverage / Liquor License Transfer",
                 )
+                self.assertEqual(
+                    by_biz["SUNSET LOUNGE SPIRITS LLC"]["transfer_stage"],
+                    "PRE_APPROVAL",
+                )
+                self.assertEqual(xf_rows[0]["business_name"], "SUNSET LOUNGE SPIRITS LLC")
                 self.assertEqual(by_biz["SUNSET LOUNGE SPIRITS LLC"]["abt_license_number"], "BEV6210000")
                 self.assertEqual(
                     by_biz["HARBOR GRILLE ACQUISITION LLC"]["transfer_signal"],
                     "Hospitality Ownership Change",
                 )
+                self.assertEqual(
+                    by_biz["HARBOR GRILLE ACQUISITION LLC"]["transfer_stage"],
+                    "POST_APPROVAL",
+                )
                 self.assertEqual(by_biz["HARBOR GRILLE ACQUISITION LLC"]["dbpr_license_number"], "SEA9999999")
                 self.assertNotIn("MUTED TRANSFER CO", xf_raw)
                 self.assertNotIn("pf_target_acquired", xf_raw)
+
+                pre_only_raw = (
+                    await server.call_tool("get_ownership_transfers", {"pre_approval_only": True})
+                )[0].text
+                pre_only_rows = json.loads(pre_only_raw)
+                self.assertEqual(len(pre_only_rows), 1)
+                self.assertEqual(pre_only_rows[0]["business_name"], "SUNSET LOUNGE SPIRITS LLC")
 
         asyncio.run(_run())
 
