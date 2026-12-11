@@ -23,6 +23,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 import uvicorn
 
+import billing_guard
 import tickets_client
 
 
@@ -1088,6 +1089,20 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
         except Exception as exc:
             return [TextContent(type="text", text=json.dumps({"ok": False, "error": str(exc)}))]
 
+    billing_ent = await billing_guard.acheck_subscriber_billing_access(operator_email)
+    if not billing_ent.get("has_active_data_access"):
+        payload, code = billing_guard.build_billing_denied_payload(billing_ent)
+        return [
+            TextContent(
+                type="text",
+                text=(
+                    f"Error: HTTP {code} — {payload['error']} "
+                    f"(status={payload['billing_status']}, reason={payload['reason']}). "
+                    f"Reactivate at {payload['reactivate_url']}"
+                ),
+            )
+        ]
+
     try:
         db_path = get_db_path(operator_email)
     except ValueError:
@@ -1353,6 +1368,11 @@ async def handle_sse(request):
     if not email:
         return JSONResponse({"error": "Unauthorized. Invalid API Key."}, status_code=401)
 
+    billing_ent = await billing_guard.acheck_subscriber_billing_access(email)
+    if not billing_ent.get("has_active_data_access"):
+        payload, code = billing_guard.build_billing_denied_payload(billing_ent)
+        return JSONResponse(payload, status_code=code)
+
     operator_email_var.set(email)
     bound_sid_holder: list[str] = []
 
@@ -1411,6 +1431,12 @@ class AsgiWrapper:
                     )
                     await resp(scope, receive, send)
                     return
+                billing_ent = await billing_guard.acheck_subscriber_billing_access(token_email)
+                if not billing_ent.get("has_active_data_access"):
+                    payload, code = billing_guard.build_billing_denied_payload(billing_ent)
+                    resp = JSONResponse(payload, status_code=code)
+                    await resp(scope, receive, send)
+                    return
                 operator_email_var.set(token_email)
             elif norm_sid:
                 if not bound_email:
@@ -1418,6 +1444,12 @@ class AsgiWrapper:
                         {"error": "Unauthorized. Unknown or expired SSE session."},
                         status_code=401,
                     )
+                    await resp(scope, receive, send)
+                    return
+                billing_ent = await billing_guard.acheck_subscriber_billing_access(bound_email)
+                if not billing_ent.get("has_active_data_access"):
+                    payload, code = billing_guard.build_billing_denied_payload(billing_ent)
+                    resp = JSONResponse(payload, status_code=code)
                     await resp(scope, receive, send)
                     return
                 operator_email_var.set(bound_email)
@@ -1459,6 +1491,13 @@ class StreamableHttpAuthDispatcher:
                     resp = JSONResponse(
                         {"error": "Unauthorized. Invalid API Key."}, status_code=401
                     )
+                    await resp(scope, receive, send)
+                    return
+
+                billing_ent = await billing_guard.acheck_subscriber_billing_access(email)
+                if not billing_ent.get("has_active_data_access"):
+                    payload, code = billing_guard.build_billing_denied_payload(billing_ent)
+                    resp = JSONResponse(payload, status_code=code)
                     await resp(scope, receive, send)
                     return
 
