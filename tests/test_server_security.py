@@ -37,6 +37,19 @@ class TestAimMcpSecurity(unittest.TestCase):
         self.workspaces_dir = Path(self.tmp.name) / "agent_workspaces"
         self.workspaces_dir.mkdir(parents=True, exist_ok=True)
         self.secret = "test-mcp-hmac-secret-do-not-use-in-prod"
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "SUPABASE_URL": "",
+                "NEXT_PUBLIC_SUPABASE_URL": "",
+                "SUPABASE_SERVICE_ROLE_KEY": "",
+                "SUPABASE_SECRET_KEY": "",
+            },
+            clear=False,
+        )
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+        server.billing_guard.clear_billing_cache()
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -144,7 +157,7 @@ class TestAimMcpSecurity(unittest.TestCase):
         return db_path
 
     def test_no_hardcoded_secrets_or_personal_paths(self) -> None:
-        for fname in ("server.py", "start_mcp.sh", "README.md", ".env.example"):
+        for fname in ("server.py", "billing_guard.py", "start_mcp.sh", "README.md", ".env.example"):
             text = (MCP_ROOT / fname).read_text(encoding="utf-8")
             self.assertNotIn("/home/kingb", text, f"Hardcoded /home/kingb found in {fname}")
             self.assertNotIn("CccWVy6URQiMYS", text, f"Hardcoded fallback secret found in {fname}")
@@ -746,6 +759,10 @@ class TestAimMcpSecurity(unittest.TestCase):
                 {
                     "AIM_GATEWAY_SIGNING_SECRET": self.secret,
                     "AGENT_WORKSPACES_DIR": str(self.workspaces_dir),
+                    "SUPABASE_URL": "",
+                    "NEXT_PUBLIC_SUPABASE_URL": "",
+                    "SUPABASE_SERVICE_ROLE_KEY": "",
+                    "SUPABASE_SECRET_KEY": "",
                 },
                 clear=False,
             ):
@@ -862,6 +879,216 @@ class TestAimMcpSecurity(unittest.TestCase):
         ):
             self.assertIn(env_key, readme)
             self.assertIn(env_key, env_ex)
+
+    def test_issue_11_evaluate_billing_row_parity_all_lifecycle_states(self) -> None:
+        from datetime import datetime, timezone
+
+        bg = server.billing_guard
+        now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+
+        # Admin & grandfathered null row
+        self.assertTrue(bg.evaluate_billing_row("brianv1981@gmail.com", {"billing_status": "PAUSED"}, now=now)["has_active_data_access"])
+        self.assertEqual(bg.evaluate_billing_row("legacy@example.com", None, now=now)["status"], "LEGACY_ACTIVE")
+        self.assertTrue(bg.evaluate_billing_row("legacy@example.com", None, now=now)["has_active_data_access"])
+
+        # Comp override & admin extension window (blocked on SUSPENDED)
+        self.assertTrue(bg.evaluate_billing_row("comp@example.com", {"billing_status": "PAUSED", "admin_comp_override": True}, now=now)["has_active_data_access"])
+        self.assertTrue(
+            bg.evaluate_billing_row(
+                "ext@example.com",
+                {"billing_status": "PAUSED", "admin_extension_until": "2026-12-20T00:00:00Z"},
+                now=now,
+            )["has_active_data_access"]
+        )
+        self.assertFalse(
+            bg.evaluate_billing_row(
+                "susp@example.com",
+                {"billing_status": "SUSPENDED", "admin_extension_until": "2026-12-20T00:00:00Z"},
+                now=now,
+            )["has_active_data_access"]
+        )
+
+        # Pilot states: pending first login -> active -> expired
+        self.assertTrue(
+            bg.evaluate_billing_row(
+                "pending@example.com",
+                {"billing_status": "PILOT_FREE", "pilot_started_at": None, "pilot_expires_at": None},
+                now=now,
+            )["has_active_data_access"]
+        )
+        self.assertTrue(
+            bg.evaluate_billing_row(
+                "pilot@example.com",
+                {"billing_status": "PILOT_FREE", "pilot_started_at": "2026-12-01T00:00:00Z", "pilot_expires_at": "2026-12-31T00:00:00Z"},
+                now=now,
+            )["has_active_data_access"]
+        )
+        exp_pilot = bg.evaluate_billing_row(
+            "expired@example.com",
+            {"billing_status": "PILOT_FREE", "pilot_started_at": "2026-10-01T00:00:00Z", "pilot_expires_at": "2026-11-01T00:00:00Z"},
+            now=now,
+        )
+        self.assertFalse(exp_pilot["has_active_data_access"])
+        self.assertEqual(exp_pilot["reason"], "pilot_expired")
+
+        # CANCELED & PAST_DUE boundaries
+        self.assertTrue(
+            bg.evaluate_billing_row(
+                "cancel_rem@example.com",
+                {"billing_status": "CANCELED", "current_period_end": "2026-12-25T00:00:00Z"},
+                now=now,
+            )["has_active_data_access"]
+        )
+        self.assertFalse(
+            bg.evaluate_billing_row(
+                "canceled@example.com",
+                {"billing_status": "CANCELED", "current_period_end": "2026-11-25T00:00:00Z"},
+                now=now,
+            )["has_active_data_access"]
+        )
+        self.assertTrue(
+            bg.evaluate_billing_row(
+                "grace@example.com",
+                {"billing_status": "PAST_DUE", "grace_until": "2026-12-14T00:00:00Z"},
+                now=now,
+            )["has_active_data_access"]
+        )
+        self.assertFalse(
+            bg.evaluate_billing_row(
+                "pastdue@example.com",
+                {"billing_status": "PAST_DUE", "grace_until": "2026-12-01T00:00:00Z"},
+                now=now,
+            )["has_active_data_access"]
+        )
+        self.assertFalse(bg.evaluate_billing_row("paused@example.com", {"billing_status": "PAUSED"}, now=now)["has_active_data_access"])
+
+    def test_issue_11_layer2_billing_gate_blocks_365d_tokens_with_402_across_transports_and_tools(self) -> None:
+        import httpx
+
+        self._create_commercial_db("active_example_com")
+        self._create_commercial_db("canceled_example_com")
+        self._create_commercial_db("expired_example_com")
+
+        # Mint valid 365-day ai-database HMAC tokens
+        ttl_365d = 365 * 86400
+        active_tok = _mint_token(self.secret, "active@example.com", ttl=ttl_365d)
+        canceled_tok = _mint_token(self.secret, "canceled@example.com", ttl=ttl_365d)
+        expired_tok = _mint_token(self.secret, "expired@example.com", ttl=ttl_365d)
+
+        billing_rows = {
+            "active@example.com": {"email": "active@example.com", "billing_status": "ACTIVE"},
+            "canceled@example.com": {
+                "email": "canceled@example.com",
+                "billing_status": "CANCELED",
+                "current_period_end": "2026-01-01T00:00:00Z",
+            },
+            "expired@example.com": {
+                "email": "expired@example.com",
+                "billing_status": "PILOT_FREE",
+                "pilot_started_at": "2026-01-01T00:00:00Z",
+                "pilot_expires_at": "2026-01-31T00:00:00Z",
+            },
+        }
+        fetch_calls: list[str] = []
+
+        async def _fake_fetch(clean_email: str):
+            fetch_calls.append(clean_email)
+            return billing_rows.get(clean_email)
+
+        async def _run() -> None:
+            server.billing_guard.clear_billing_cache()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "AIM_GATEWAY_SIGNING_SECRET": self.secret,
+                        "AGENT_WORKSPACES_DIR": str(self.workspaces_dir),
+                        "SUPABASE_URL": "https://mock.supabase.co",
+                        "SUPABASE_SERVICE_ROLE_KEY": "mock-service-role-key",
+                    },
+                    clear=False,
+                ),
+                mock.patch.object(server.billing_guard, "_fetch_billing_row_async", side_effect=_fake_fetch),
+            ):
+                async with server._lifespan(server._base_starlette):
+                    transport = httpx.ASGITransport(app=server.starlette_app)
+                    async with httpx.AsyncClient(
+                        transport=transport, base_url="https://mcp.example.org"
+                    ) as client:
+                        # 1. CANCELED 365d token rejected with HTTP 402 on /mcp, /sse, and /messages
+                        c_mcp = await client.post(
+                            "/mcp",
+                            headers={
+                                "Authorization": f"Bearer {canceled_tok}",
+                                "Accept": "application/json, text/event-stream",
+                            },
+                            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                        )
+                        self.assertEqual(c_mcp.status_code, 402, c_mcp.text)
+                        self.assertEqual(c_mcp.json()["billing_status"], "CANCELED")
+
+                        c_sse = await client.get(
+                            "/sse",
+                            headers={"Authorization": f"Bearer {canceled_tok}"},
+                        )
+                        self.assertEqual(c_sse.status_code, 402, c_sse.text)
+
+                        c_msg = await client.post(
+                            "/messages/",
+                            headers={"Authorization": f"Bearer {canceled_tok}"},
+                            json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                        )
+                        self.assertEqual(c_msg.status_code, 402, c_msg.text)
+                        # Verify 60s TTL cache prevented redundant Supabase hits across the 3 requests
+                        self.assertEqual(fetch_calls.count("canceled@example.com"), 1)
+
+                        # 2. Expired pilot 365d token rejected with HTTP 402
+                        e_mcp = await client.post(
+                            "/mcp",
+                            headers={
+                                "Authorization": f"Bearer {expired_tok}",
+                                "Accept": "application/json, text/event-stream",
+                            },
+                            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                        )
+                        self.assertEqual(e_mcp.status_code, 402, e_mcp.text)
+                        self.assertEqual(e_mcp.json()["reason"], "pilot_expired")
+
+                        # 3. ACTIVE 365d token succeeds on /mcp and call_tool, then blocks if mid-session canceled
+                        ok_init = await client.post(
+                            "/mcp",
+                            headers={
+                                "Authorization": f"Bearer {active_tok}",
+                                "Accept": "application/json, text/event-stream",
+                                "Content-Type": "application/json",
+                            },
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "initialize",
+                                "params": {
+                                    "protocolVersion": "2025-03-26",
+                                    "capabilities": {},
+                                    "clientInfo": {"name": "test-client", "version": "1.0.0"},
+                                },
+                            },
+                        )
+                        self.assertEqual(ok_init.status_code, 200, ok_init.text)
+
+                        # Simulate mid-session pause + cache expiry -> call_tool enforces 402 guard
+                        billing_rows["active@example.com"] = {
+                            "email": "active@example.com",
+                            "billing_status": "PAUSED",
+                        }
+                        server.billing_guard.clear_billing_cache()
+                        tok_ctx = server.operator_email_var.set("active@example.com")
+                        try:
+                            tool_out = await server.call_tool("get_b2b_hot_leads", {"limit": 5})
+                            self.assertIn("HTTP 402", tool_out[0].text)
+                        finally:
+                            server.operator_email_var.reset(tok_ctx)
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":
