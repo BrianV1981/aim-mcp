@@ -1092,38 +1092,42 @@ class TestAimMcpSecurity(unittest.TestCase):
 
 
     def test_lead_score_conviction_decay_outranks_stale_pf_target_acquired(self) -> None:
-        import sqlite3, tempfile
-        with tempfile.TemporaryDirectory() as td:
-            dbp = Path(td) / "joshua.db"
-            conn = sqlite3.connect(str(dbp))
-            conn.execute(
-                "CREATE TABLE master_leads ("
-                "business_name TEXT, address TEXT, zip TEXT, priority_class TEXT, "
-                "lead_score TEXT, pf_target_acquired INTEGER, date_discovered TEXT, muted TEXT)"
-            )
-            conn.executemany(
-                "INSERT INTO master_leads VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
-                [
-                    ("PIZZARDIS", "7820 49 ST N", "33781", "SINGLE_HIT: DBPR", "8539", 1, "2026-09-03"),
-                    ("BEN THANH RESTAURANT", "4200 62 AVE N STE C", "33781", "SINGLE_HIT: PRE_APPROVAL_DBPR_1034", "32548", 0, "2026-12-10"),
-                ],
-            )
-            conn.commit()
-            conn.close()
+        import sqlite3
+        ws = self.workspaces_dir / "agent-decay_example_com" / "shared_database"
+        ws.mkdir(parents=True, exist_ok=True)
+        dbp = ws / "joshua.db"
+        conn = sqlite3.connect(str(dbp))
+        conn.execute(
+            "CREATE TABLE master_leads ("
+            "business_name TEXT, address TEXT, zip TEXT, priority_class TEXT, "
+            "lead_score TEXT, pf_target_acquired INTEGER, date_discovered TEXT, muted TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO master_leads VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+            [
+                ("PIZZARDIS", "7820 49 ST N", "33781", "SINGLE_HIT: DBPR", "8539", 1, "2026-09-03"),
+                ("BEN THANH RESTAURANT", "4200 62 AVE N STE C", "33781", "SINGLE_HIT: PRE_APPROVAL_DBPR_1034", "32548", 0, "2026-12-10"),
+            ],
+        )
+        conn.commit()
+        conn.close()
 
-            async def _check():
-                with unittest.mock.patch.object(server, "get_db_path", return_value=str(dbp)), \
-                     unittest.mock.patch.object(server.billing_guard, "check_operator_billing_access", return_value=(True, "")):
-                    tok = server.operator_email_var.set("rep@example.com")
-                    try:
-                        out = await server.call_tool("get_b2b_hot_leads", {"zip_code": "33781", "limit": 5})
-                        rows = json.loads(out[0].text)
-                        self.assertEqual(rows[0]["business_name"], "BEN THANH RESTAURANT")
-                        self.assertEqual(rows[1]["business_name"], "PIZZARDIS")
-                    finally:
-                        server.operator_email_var.reset(tok)
+        async def _check() -> None:
+            tok = server.operator_email_var.set("decay@example.com")
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {"AGENT_WORKSPACES_DIR": str(self.workspaces_dir)},
+                    clear=False,
+                ):
+                    out = await server.call_tool("get_b2b_hot_leads", {"zip_code": "33781", "limit": 5})
+                    rows = json.loads(out[0].text)
+                    self.assertEqual(rows[0]["business_name"], "BEN THANH RESTAURANT")
+                    self.assertEqual(rows[1]["business_name"], "PIZZARDIS")
+            finally:
+                server.operator_email_var.reset(tok)
 
-            asyncio.run(_check())
+        asyncio.run(_check())
 
 
 if __name__ == "__main__":
