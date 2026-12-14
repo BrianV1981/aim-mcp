@@ -1208,7 +1208,7 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
         )
         params.extend([like_pat] * len(searchable_cols))
         order_sql = _build_order_by(
-            existing_cols, ("pf_target_acquired", "lead_score", "date_discovered")
+            existing_cols, ("lead_score", "pf_target_acquired", "date_discovered")
         )
 
     elif name == "get_b2b_hot_leads":
@@ -1234,7 +1234,7 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
         if hot_preds:
             where_clauses.append(f"({' OR '.join(hot_preds)})")
         order_sql = _build_order_by(
-            existing_cols, ("pf_target_acquired", "lead_score", "date_discovered")
+            existing_cols, ("lead_score", "pf_target_acquired", "date_discovered")
         )
 
     elif name == "get_startups":
@@ -1327,7 +1327,7 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
         )
         order_sql = _build_order_by(
             existing_cols,
-            ("pf_target_acquired", "lead_score", "date_discovered"),
+            ("lead_score", "pf_target_acquired", "date_discovered"),
             extra_prefix=pre_case,
         )
 
