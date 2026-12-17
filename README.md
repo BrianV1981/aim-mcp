@@ -78,9 +78,9 @@ For older stdio-only MCP hosts that do not yet support native HTTP/SSE URLs:
 | Tool | Description |
 |------|-------------|
 | `describe_territory_schema` | Returns subscriber-safe schema metadata (`master_leads` and `daily_dossiers` columns, active lead count, covered cities/counties/ZIPs, and latest dossier date). Call first before writing custom SQL. |
-| `search_leads` | Case-insensitive parameterized keyword search across business name, owner/officer names, street address, city, ZIP, and summary intelligence (`city`, `county`, `zip`, `limit` supported). |
+| `search_leads` | Case-insensitive parameterized keyword search across business name, owner/officer names, street address, city, ZIP, and summary intelligence, ranked conviction-first (`conviction_tier` then `conviction_score`, with `signal_modules` and `conviction_factors`). |
 | `query_leaddeeds_database` | Executes a single read-only `SELECT` / `WITH` query against `master_leads` or `daily_dossiers` under C-level `set_authorizer` column scrubbing, `100`-row clamp, and `2.5s` CPU timeout. |
-| `get_b2b_hot_leads` | Returns prioritized multi-signal commercial openings and territory signals ordered by verified contact availability, lead score, and discovery date. |
+| `get_b2b_hot_leads` | Returns prioritized multi-signal commercial openings and territory signals ordered conviction-first (`conviction_tier` / `conviction_score` 1–99, with `signal_modules` and `conviction_factors`), then contact availability and date. |
 | `get_startups` | Returns verified day-zero commercial startups and new operating entities in your territory. |
 | `get_direct_contacts` | Returns territory leads with verified principal or decision-maker phone numbers or email addresses. |
 | `get_available_properties` | Returns active commercial real estate inventory in your subscribed territory. |

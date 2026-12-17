@@ -237,6 +237,10 @@ SAFE_MASTER_COLUMNS: tuple[str, ...] = (
     "expiration_date",
     "impacted_utility",
     "lead_score",
+    "conviction_score",
+    "conviction_tier",
+    "conviction_factors",
+    "signal_modules",
     "date_discovered",
     "last_updated_date",
 )
@@ -675,7 +679,8 @@ async def list_tools() -> list[Tool]:
             name="search_leads",
             description=(
                 "Searches your territory leads by keyword across business name, owner/officer names, "
-                "street address, city, ZIP code, and summary intelligence."
+                "street address, city, ZIP code, and summary intelligence, ranked conviction-first "
+                "(conviction_tier HIGH > MEDIUM > LOW > SKIP, then conviction_score 1-99)."
             ),
             inputSchema={
                 "type": "object",
@@ -710,7 +715,8 @@ async def list_tools() -> list[Tool]:
             name="get_b2b_hot_leads",
             description=(
                 "Returns prioritized B2B commercial openings and high-conviction territory "
-                "signals ordered by verified contact availability and discovery date."
+                "signals ordered conviction-first (conviction_tier then conviction_score 1-99, "
+                "including signal_modules and conviction_factors), then contact availability and date."
             ),
             inputSchema=_wrapper_filter_schema(),
         ),
@@ -971,7 +977,23 @@ def _append_standard_filters(
         params.append(zip_val)
 
 
-_NUMERIC_ORDER_COLS = frozenset({"lead_score", "pf_target_acquired", "total_signals"})
+_NUMERIC_ORDER_COLS = frozenset(
+    {"conviction_score", "lead_score", "pf_target_acquired", "total_signals"}
+)
+
+
+def _conviction_order_prefix(existing_cols: set[str]) -> str:
+    parts: list[str] = []
+    if "conviction_tier" in existing_cols:
+        parts.append(
+            "CASE UPPER(COALESCE(conviction_tier, '')) "
+            "WHEN 'HIGH' THEN 4 WHEN 'MEDIUM' THEN 3 WHEN 'LOW' THEN 2 WHEN 'SKIP' THEN 1 ELSE 0 END DESC"
+        )
+    if "conviction_score" in existing_cols:
+        parts.append(
+            "CAST(COALESCE(NULLIF(TRIM(CAST(conviction_score AS TEXT)), ''), '0') AS REAL) DESC"
+        )
+    return ", ".join(parts)
 
 
 def _build_order_by(existing_cols: set[str], preferred: tuple[str, ...], *, extra_prefix: str = "") -> str:
@@ -1208,7 +1230,9 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
         )
         params.extend([like_pat] * len(searchable_cols))
         order_sql = _build_order_by(
-            existing_cols, ("lead_score", "pf_target_acquired", "date_discovered")
+            existing_cols,
+            ("lead_score", "pf_target_acquired", "date_discovered"),
+            extra_prefix=_conviction_order_prefix(existing_cols),
         )
 
     elif name == "get_b2b_hot_leads":
@@ -1234,7 +1258,9 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
         if hot_preds:
             where_clauses.append(f"({' OR '.join(hot_preds)})")
         order_sql = _build_order_by(
-            existing_cols, ("lead_score", "pf_target_acquired", "date_discovered")
+            existing_cols,
+            ("lead_score", "pf_target_acquired", "date_discovered"),
+            extra_prefix=_conviction_order_prefix(existing_cols),
         )
 
     elif name == "get_startups":
@@ -1247,7 +1273,9 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
                 "(priority_class LIKE 'SINGLE_HIT:%' OR priority_class LIKE 'MULTI_HIT:%')"
             )
         order_sql = _build_order_by(
-            existing_cols, ("pf_target_acquired", "date_discovered")
+            existing_cols,
+            ("pf_target_acquired", "date_discovered"),
+            extra_prefix=_conviction_order_prefix(existing_cols),
         )
 
     elif name == "get_direct_contacts":
@@ -1266,7 +1294,11 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
                 )
             ]
         where_clauses.append(f"({' OR '.join(contact_checks)})")
-        order_sql = _build_order_by(existing_cols, ("date_discovered",))
+        order_sql = _build_order_by(
+            existing_cols,
+            ("date_discovered",),
+            extra_prefix=_conviction_order_prefix(existing_cols),
+        )
 
     elif name == "get_available_properties":
         if "priority_class" not in existing_cols:
