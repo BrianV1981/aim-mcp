@@ -659,6 +659,14 @@ def _wrapper_filter_schema() -> dict[str, Any]:
                 "type": "string",
                 "description": "Optional 5-digit ZIP code filter.",
             },
+            "exclude_skip": {
+                "type": "boolean",
+                "description": "Defaults to true: omit conviction_tier=SKIP rows from normal lead lists. Set false only for an explicit excluded/watch review.",
+            },
+            "exclude_ucc_only": {
+                "type": "boolean",
+                "description": "Defaults to true: omit UCC-only equipment-financing rows from lead lists. Set false only for an explicit Financing-only / not-a-lead review.",
+            },
         },
     }
 
@@ -680,7 +688,9 @@ async def list_tools() -> list[Tool]:
             description=(
                 "Searches your territory leads by keyword across business name, owner/officer names, "
                 "street address, city, ZIP code, and summary intelligence, ranked conviction-first "
-                "(conviction_tier HIGH > MEDIUM > LOW > SKIP, then conviction_score 1-99)."
+                "(conviction_tier HIGH > MEDIUM > LOW > SKIP, then conviction_score 1-99). "
+                "SKIP rows and UCC-only equipment-financing rows are excluded by default "
+                "(pass exclude_skip=false / exclude_ucc_only=false only for an explicit review)."
             ),
             inputSchema={
                 "type": "object",
@@ -716,7 +726,9 @@ async def list_tools() -> list[Tool]:
             description=(
                 "Returns prioritized B2B commercial openings and high-conviction territory "
                 "signals ordered conviction-first (conviction_tier then conviction_score 1-99, "
-                "including signal_modules and conviction_factors), then contact availability and date."
+                "including signal_modules and conviction_factors), then contact availability and date. "
+                "SKIP rows and UCC-only equipment-financing rows are excluded by default "
+                "(pass exclude_skip=false / exclude_ucc_only=false only for an explicit review)."
             ),
             inputSchema=_wrapper_filter_schema(),
         ),
@@ -977,6 +989,43 @@ def _append_standard_filters(
         params.append(zip_val)
 
 
+def _query_bool_arg(arguments: dict[str, Any], key: str, default: bool = True) -> bool:
+    raw = arguments.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _append_suppression_filters(
+    where_clauses: list[str],
+    existing_cols: set[str],
+    arguments: dict[str, Any],
+) -> None:
+    """Default-exclude SKIP and UCC-only financing rows from top-lead wrappers (Issue #742)."""
+    if _query_bool_arg(arguments, "exclude_skip", True) and "conviction_tier" in existing_cols:
+        where_clauses.append("UPPER(COALESCE(conviction_tier, '')) != 'SKIP'")
+    if _query_bool_arg(arguments, "exclude_ucc_only", True):
+        preds: list[str] = []
+        if "signal_modules" in existing_cols:
+            preds.append("LOWER(TRIM(COALESCE(signal_modules, ''))) = 'ucc'")
+        if "priority_class" in existing_cols:
+            sm_empty = "COALESCE(TRIM(signal_modules), '') = ''" if "signal_modules" in existing_cols else "1 = 1"
+            preds.append(
+                f"({sm_empty} AND UPPER(COALESCE(priority_class, '')) LIKE '%UCC%' "
+                "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%DBPR%' "
+                "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%ABT%' "
+                "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%PERMIT%' "
+                "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%CORP%' "
+                "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%FIC%' "
+                "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%NEWS%' "
+                "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%LEASE_SIGNED%')"
+            )
+        if preds:
+            where_clauses.append("NOT (" + " OR ".join(preds) + ")")
+
+
 _NUMERIC_ORDER_COLS = frozenset(
     {"conviction_score", "lead_score", "pf_target_acquired", "total_signals"}
 )
@@ -1188,6 +1237,8 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
     where_clauses: list[str] = []
     params: list[Any] = []
     _append_standard_filters(where_clauses, params, existing_cols, args)
+    if name in {"search_leads", "get_b2b_hot_leads", "get_startups", "get_direct_contacts"}:
+        _append_suppression_filters(where_clauses, existing_cols, args)
 
     if name == "search_leads":
         kw = str(args.get("keyword") or "").strip()

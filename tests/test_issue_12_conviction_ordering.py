@@ -105,12 +105,26 @@ class TestConvictionOrdering(unittest.TestCase):
             self.assertEqual([r["business_name"] for r in hot_rows], [
                 "HELL'S DETAILING LLC",
                 "MID TOWN CAFE",
-                "CHASE DIAMOND LLC",
             ])
             self.assertEqual(hot_rows[0]["conviction_tier"], "HIGH")
             self.assertEqual(hot_rows[0]["conviction_score"], "62")
             self.assertEqual(hot_rows[0]["signal_modules"], "corp,loopnet")
             self.assertIn("conviction_factors", hot_rows[0])
+
+            # Issue #742: UCC-only SKIP rows are excluded by default; explicit include returns them.
+            hot_all = json.loads(
+                (
+                    await server.call_tool(
+                        "get_b2b_hot_leads",
+                        {"limit": 10, "exclude_skip": False, "exclude_ucc_only": False},
+                    )
+                )[0].text
+            )
+            self.assertEqual([r["business_name"] for r in hot_all], [
+                "HELL'S DETAILING LLC",
+                "MID TOWN CAFE",
+                "CHASE DIAMOND LLC",
+            ])
 
             search_out = (
                 await server.call_tool("search_leads", {"keyword": "PINELLAS", "limit": 10})
@@ -119,8 +133,19 @@ class TestConvictionOrdering(unittest.TestCase):
             self.assertEqual(search_rows[0]["business_name"], "HELL'S DETAILING LLC")
             self.assertLess(
                 [r["business_name"] for r in search_rows].index("HELL'S DETAILING LLC"),
-                [r["business_name"] for r in search_rows].index("CHASE DIAMOND LLC"),
+                [r["business_name"] for r in search_rows].index("MID TOWN CAFE"),
             )
+            self.assertNotIn("CHASE DIAMOND LLC", [r["business_name"] for r in search_rows])
+
+            search_all = json.loads(
+                (
+                    await server.call_tool(
+                        "search_leads",
+                        {"keyword": "PINELLAS", "limit": 10, "exclude_skip": False, "exclude_ucc_only": False},
+                    )
+                )[0].text
+            )
+            self.assertIn("CHASE DIAMOND LLC", [r["business_name"] for r in search_all])
 
             raw_sql = server._execute_sql(
                 str(db_path),
