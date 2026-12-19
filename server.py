@@ -246,7 +246,7 @@ SAFE_MASTER_COLUMNS: tuple[str, ...] = (
 )
 
 SAFE_MASTER_COLUMNS_SET = frozenset(c.lower() for c in SAFE_MASTER_COLUMNS)
-RAW_QUERY_ALLOWED_MASTER_COLUMNS = SAFE_MASTER_COLUMNS_SET | {"muted"}
+RAW_QUERY_ALLOWED_MASTER_COLUMNS = SAFE_MASTER_COLUMNS_SET | {"muted", "in_contract_territory"}
 SAFE_DOSSIER_COLUMNS_SET = frozenset({"date", "markdown_content"})
 RAW_QUERY_ALLOWED_DOSSIER_COLUMNS = SAFE_DOSSIER_COLUMNS_SET | {"emailed"}
 ALLOWED_TABLES = frozenset({"master_leads", "daily_dossiers"})
@@ -558,22 +558,40 @@ def _execute_sql(
                     )
                 ]
             query = stripped
+            # #753: Block schema-qualified references (main.master_leads / temp.*)
+            # that would bypass muted='1' or in_contract_territory=1 CTE enforcement.
+            if re.search(
+                r'(?:\bmain\b|"main"|`main`|\[main\]|\btemp\b|"temp"|`temp`|\[temp\])\s*\.',
+                query,
+                re.IGNORECASE,
+            ):
+                return [
+                    TextContent(
+                        type="text",
+                        text="SQL Error: Schema-qualified table references (main./temp.) are not permitted.",
+                    )
+                ]
             if not re.search(r"\blimit\b", query, re.IGNORECASE):
                 query = f"{query} LIMIT 100"
 
         master_cols = {c.lower() for c in _get_table_columns(db_path, "master_leads")}
         disallowed_physical_cols = master_cols - SAFE_MASTER_COLUMNS_SET
 
+        cte_preds: list[str] = []
+        if "muted" in master_cols:
+            cte_preds.append("COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE')")
+        if "in_contract_territory" in master_cols:
+            cte_preds.append("COALESCE(CAST(in_contract_territory AS TEXT), '1') NOT IN ('0', 'false', 'FALSE')")
+
         if (
             raw_user_query
             and not is_dossier
-            and "muted" in master_cols
+            and cte_preds
             and re.search(r"\bmaster_leads\b", query, re.IGNORECASE)
             and "main.master_leads" not in query.lower()
         ):
             cte_body = (
-                "master_leads AS (SELECT * FROM main.master_leads "
-                "WHERE COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE'))"
+                f"master_leads AS (SELECT * FROM main.master_leads WHERE {' AND '.join(cte_preds)})"
             )
             m_rec = re.match(r"^(\s*WITH\s+RECURSIVE\s+)", query, re.IGNORECASE)
             m_with = re.match(r"^(\s*WITH\s+)", query, re.IGNORECASE)
@@ -920,6 +938,8 @@ def _describe_territory_schema_sync(db_path: str) -> dict[str, Any]:
             where_parts: list[str] = []
             if "muted" in existing_master:
                 where_parts.append("COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE')")
+            if "in_contract_territory" in existing_master:
+                where_parts.append("COALESCE(CAST(in_contract_territory AS TEXT), '1') NOT IN ('0', 'false', 'FALSE')")
             if "priority_class" in existing_master:
                 where_parts.append("COALESCE(priority_class, '') NOT LIKE 'MUTED%'")
                 where_parts.append("COALESCE(priority_class, '') NOT LIKE 'ARCHIVED_STALE_%'")
@@ -973,6 +993,8 @@ def _append_standard_filters(
 ) -> None:
     if "muted" in existing_cols:
         where_clauses.append("COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE')")
+    if "in_contract_territory" in existing_cols:
+        where_clauses.append("COALESCE(CAST(in_contract_territory AS TEXT), '1') NOT IN ('0', 'false', 'FALSE')")
     if "priority_class" in existing_cols:
         where_clauses.append("COALESCE(priority_class, '') NOT LIKE 'MUTED%'")
         where_clauses.append("COALESCE(priority_class, '') NOT LIKE 'ARCHIVED_STALE_%'")
