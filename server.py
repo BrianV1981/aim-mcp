@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import sqlite3
 import sys
 import time
@@ -486,7 +487,9 @@ def _quote_sqlite_ident(name: str) -> str:
     return '"' + str(name).replace('"', '""') + '"'
 
 
-def _build_master_temp_view_sql(physical_cols: list[str], cte_preds: list[str]) -> str:
+def _build_master_temp_views_sql(
+    secret_view: str, physical_cols: list[str], cte_preds: list[str]
+) -> tuple[str, str]:
     proj_parts: list[str] = []
     for col in physical_cols:
         cl = col.lower()
@@ -499,10 +502,16 @@ def _build_master_temp_view_sql(physical_cols: list[str], cte_preds: list[str]) 
             proj_parts.append(qcol)
     select_list = ", ".join(proj_parts) if proj_parts else "*"
     where_sql = f" WHERE {' AND '.join(cte_preds)}" if cte_preds else ""
-    return f"CREATE TEMP VIEW master_leads AS SELECT {select_list} FROM main.master_leads{where_sql} LIMIT -1"
+    qsec = _quote_sqlite_ident(secret_view)
+    inner = f"CREATE TEMP VIEW {qsec} AS SELECT {select_list} FROM main.master_leads{where_sql} LIMIT -1"
+    outer = f"CREATE TEMP VIEW master_leads AS SELECT * FROM temp.{qsec} LIMIT -1"
+    return inner, outer
 
 
-def _make_sqlite_authorizer(raw_user_query: bool, *, enforce_master_temp_view: bool = False):
+def _make_sqlite_authorizer(raw_user_query: bool, *, secret_master_view: str | None = None):
+    sec_lower = (secret_master_view or "").lower()
+    allowed_tables = ALLOWED_TABLES | ({sec_lower} if sec_lower else set())
+
     def _authorizer(
         action: int,
         arg1: str | None,
@@ -524,19 +533,25 @@ def _make_sqlite_authorizer(raw_user_query: bool, *, enforce_master_temp_view: b
             col = (arg2 or "").lower()
             db = (dbname or "").lower()
             src = (source or "").lower()
-            if tbl.startswith("sqlite_") or tbl not in ALLOWED_TABLES:
+            if tbl.startswith("sqlite_") or tbl not in allowed_tables:
                 return sqlite3.SQLITE_DENY
             if raw_user_query:
-                # #797 P0-04: Direct or CTE reads against physical main.master_leads are forbidden;
-                # all raw SQL reads MUST flow through our filtered `TEMP VIEW master_leads`.
-                if enforce_master_temp_view and tbl == "master_leads" and db == "main" and src != "master_leads":
-                    return sqlite3.SQLITE_DENY
+                # #797 P0-04 (Pass 65): Cryptographic two-view capability authorizer blocks all direct,
+                # single-quoted, or CTE-shadowed (`WITH master_leads AS (...)`) reads on main.master_leads.
+                if sec_lower:
+                    if tbl == "master_leads" and db == "main" and src != sec_lower:
+                        return sqlite3.SQLITE_DENY
+                    if tbl == sec_lower and src != "master_leads":
+                        return sqlite3.SQLITE_DENY
                 if col:
                     if tbl == "master_leads":
-                        if db == "main" and src == "master_leads":
+                        if sec_lower and db == "main" and src == sec_lower:
                             if col not in (SAFE_MASTER_COLUMNS_SET | {"muted", "in_contract_territory"}):
                                 return sqlite3.SQLITE_IGNORE
                         elif col not in RAW_QUERY_ALLOWED_MASTER_COLUMNS:
+                            return sqlite3.SQLITE_IGNORE
+                    elif sec_lower and tbl == sec_lower:
+                        if col not in (RAW_QUERY_ALLOWED_MASTER_COLUMNS | {"in_contract_territory"}):
                             return sqlite3.SQLITE_IGNORE
                     if tbl == "daily_dossiers" and col not in RAW_QUERY_ALLOWED_DOSSIER_COLUMNS:
                         return sqlite3.SQLITE_IGNORE
@@ -686,12 +701,11 @@ def _execute_sql(
                         text="SQL Error: Only single-statement read-only SELECT queries are permitted.",
                     )
                 ]
-            # #753 / #797 P0-04: Block schema-qualified references (main.master_leads / temp.*)
-            # AFTER stripping `--` and `/*...*/` comments so `main/**/.master_leads` never slips past.
-            if re.search(
-                r'(?:\bmain\b|"main"|`main`|\[main\]|\btemp\b|"temp"|`temp`|\[temp\])\s*\.',
-                code_stripped,
-                re.IGNORECASE,
+            # #753 / #797 P0-04: Block schema-qualified references (main., "main"., 'main'., temp.*)
+            # AFTER stripping `--` and `/*...*/` comments so `main/**/.master_leads` & `'main'.master_leads` fail closed.
+            schema_qual_re = r"""(?:\bmain\b|"main"|'main'|`main`|\[main\]|\btemp\b|"temp"|'temp'|`temp`|\[temp\])\s*\."""
+            if re.search(schema_qual_re, stripped, re.IGNORECASE) or re.search(
+                schema_qual_re, code_stripped, re.IGNORECASE
             ):
                 return [
                     TextContent(
@@ -733,17 +747,20 @@ def _execute_sql(
                     conn.enable_load_extension(False)
                 except Exception:
                     pass
-            enforce_temp_view = bool(raw_user_query and ordered_master_cols)
-            if enforce_temp_view:
+            secret_view: str | None = None
+            if raw_user_query and ordered_master_cols:
+                secret_view = f"_aim_sec_{secrets.token_hex(12)}"
+                inner_v, outer_v = _build_master_temp_views_sql(secret_view, ordered_master_cols, cte_preds)
                 conn.execute("PRAGMA temp_store = MEMORY")
-                conn.execute(_build_master_temp_view_sql(ordered_master_cols, cte_preds))
+                conn.execute(inner_v)
+                conn.execute(outer_v)
             conn.execute("PRAGMA query_only = ON")
             conn.row_factory = sqlite3.Row
             conn.set_progress_handler(_progress_guard, 2000)
             conn.set_authorizer(
                 _make_sqlite_authorizer(
                     raw_user_query=raw_user_query,
-                    enforce_master_temp_view=enforce_temp_view,
+                    secret_master_view=secret_view,
                 )
             )
 

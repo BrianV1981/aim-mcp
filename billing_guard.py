@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 import httpx
 
-DEFAULT_ADMIN_EMAILS = frozenset({"brianv1981@gmail.com", "bvasquez@skorbane.com"})
+DEFAULT_ADMIN_EMAILS: frozenset[str] = frozenset()
 INACTIVE_OPERATOR_STATUSES = frozenset(
     {"paused", "disabled", "archived", "suspended", "decommissioned", "revoked"}
 )
@@ -670,6 +670,10 @@ async def acheck_subscriber_billing_access(
         }
 
 
+def _portal_base_url() -> str:
+    return (os.environ.get("AIM_PORTAL_URL") or "").strip().rstrip("/")
+
+
 def build_billing_denied_payload(ent: dict[str, Any]) -> tuple[dict[str, Any], int]:
     reason = str(ent.get("reason") or "account_paused")
     if ent.get("http_status"):
@@ -679,19 +683,21 @@ def build_billing_denied_payload(ent: dict[str, Any]) -> tuple[dict[str, Any], i
     else:
         status_code = 402
 
+    portal_url = _portal_base_url()
     if status_code == 503:
         err_msg = "Service temporarily unavailable while verifying subscription entitlement."
     elif reason == "tos_acceptance_required":
-        err_msg = "Forbidden. Please sign in to https://www.leaddeeds.com/dashboard to accept the current Terms of Service before accessing MCP tools."
+        tos_url = f" to {portal_url}/dashboard" if portal_url else ""
+        err_msg = f"Forbidden. Please sign in{tos_url} to accept the current Terms of Service before accessing MCP tools."
     elif reason == "operator_inactive_or_legacy":
         err_msg = "Forbidden. This operator seat has been deactivated or replaced."
     else:
-        err_msg = "Payment Required. Active LeadDeeds subscription or pilot required for MCP database access."
+        err_msg = "Payment Required. Active subscription or pilot required for MCP database access."
 
-    payload = {
+    payload: dict[str, Any] = {
         "error": err_msg,
         "billing_status": ent.get("status") or "PAUSED",
         "reason": reason,
-        "reactivate_url": "https://www.leaddeeds.com/dashboard/account#billing",
+        "reactivate_url": f"{portal_url}/dashboard/account#billing" if portal_url else "/dashboard/account#billing",
     }
     return payload, status_code

@@ -64,6 +64,7 @@ class TestIssue797AimMcpPhase1(unittest.TestCase):
 
     def test_p0_02_billing_guard_lockstep_suspended_child_seat_legacy_and_fail_closed(self) -> None:
         now = dt.datetime(2026, 12, 26, 12, 0, 0, tzinfo=dt.timezone.utc)
+        self.assertEqual(billing_guard.DEFAULT_ADMIN_EMAILS, frozenset())
 
         # 1. Hard SUSPENDED MUST override admin_comp_override
         susp_comp = billing_guard.evaluate_billing_row(
@@ -271,14 +272,18 @@ class TestIssue797AimMcpPhase1(unittest.TestCase):
             conn.commit()
             conn.close()
 
-            # 1. All SQLite comment-injected main. / temp. / CTE bypass vectors MUST fail closed
+            # 1. All SQLite comment-injected, single-quoted schema, and CTE shadow bypass vectors MUST fail closed (incl. Pass 65)
             bypass_queries = [
                 "SELECT business_name FROM main/**/.master_leads",
                 "SELECT business_name FROM main--comment\n.master_leads",
                 'SELECT business_name FROM "main"/*x*/."master_leads"',
+                "SELECT business_name FROM 'main'.master_leads",
+                "SELECT business_name FROM 'temp'.master_leads",
                 "SELECT business_name FROM [main]/**/.[master_leads]",
                 "SELECT business_name FROM `main`--x\n.`master_leads`",
                 "WITH sneaky AS (SELECT * FROM main/**/.master_leads) SELECT business_name FROM sneaky",
+                "WITH master_leads AS (SELECT * FROM 'main'.master_leads) SELECT * FROM master_leads",
+                "WITH master_leads AS (SELECT * FROM main.master_leads) SELECT * FROM master_leads",
                 "SELECT business_name FROM master_leads /* unclosed comment",
             ]
             for q in bypass_queries:
@@ -286,6 +291,15 @@ class TestIssue797AimMcpPhase1(unittest.TestCase):
                 self.assertIn("error", out.lower(), f"Bypass was not blocked: {q} -> {out}")
                 self.assertNotIn("Muted Residential", out)
                 self.assertNotIn("Neighboring Unpaid Zip", out)
+
+            # Legitimate user CTEs over filtered master_leads MUST succeed with hidden rows excluded
+            cte_out = server._execute_sql(
+                str(db_path),
+                "WITH top_leads AS (SELECT business_name FROM master_leads) SELECT business_name FROM top_leads",
+                raw_user_query=True,
+            )[0].text
+            cte_rows = json.loads(cte_out)
+            self.assertEqual([r["business_name"] for r in cte_rows], ["Allowed Cafe"])
 
             # 2. Aliasing internal columns (`in_contract_territory`, `matched_pattern`) must NOT leak hidden rows or values
             alias_out = server._execute_sql(

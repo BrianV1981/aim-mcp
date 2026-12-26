@@ -890,8 +890,13 @@ class TestAimMcpSecurity(unittest.TestCase):
         bg = server.billing_guard
         now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
 
-        # Admin & grandfathered null row
-        self.assertTrue(bg.evaluate_billing_row("brianv1981@gmail.com", {"billing_status": "PAUSED"}, now=now)["has_active_data_access"])
+        # Admin (via AIM_ADMIN_CLI_EMAILS env) & grandfathered null row
+        with mock.patch.dict(os.environ, {"AIM_ADMIN_CLI_EMAILS": "ops-admin@example.com"}, clear=False):
+            self.assertTrue(
+                bg.evaluate_billing_row("ops-admin@example.com", {"billing_status": "PAUSED"}, now=now)[
+                    "has_active_data_access"
+                ]
+            )
         self.assertEqual(bg.evaluate_billing_row("legacy@example.com", None, now=now)["status"], "LEGACY_ACTIVE")
         self.assertTrue(bg.evaluate_billing_row("legacy@example.com", None, now=now)["has_active_data_access"])
 
