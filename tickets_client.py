@@ -13,6 +13,17 @@ VALID_CATEGORIES = frozenset(
 )
 MAX_TICKETS_PER_HOUR = 10
 MAX_COMMENTS_PER_HOUR = 30
+_SAFE_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
+def _assert_safe_uuid(raw_id: Any, field_name: str = "id") -> str:
+    cleaned = str(raw_id or "").strip()
+    if not _SAFE_UUID_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid {field_name}: expected canonical UUID.")
+    return cleaned
 _STRIP_INTERNAL_KEYS = frozenset(
     {
         "github_issue_number",
@@ -57,6 +68,7 @@ def _headers(key: str, prefer: str = "") -> dict[str, str]:
 def _scrub_text(raw: Any) -> str:
     txt = str(raw or "")
     txt = re.sub(r"https?://github\.com/[^\s)]+", "[internal reference]", txt, flags=re.I)
+    txt = re.sub(r"/home/[A-Za-z0-9_.-]+/[^\s)'\"]+", "[internal path]", txt)
     return txt
 
 
@@ -110,7 +122,7 @@ def list_tickets(
     lim = max(1, min(int(limit or 25), 50))
     params: dict[str, str] = {
         "select": "id,ticket_number,submitter_email,operator_id,category,module_context,source,title,description,status,email_subscribed,created_at,updated_at,edited_at,closed_at",
-        "submitter_email": f"ilike.{clean_email}",
+        "submitter_email": f"eq.{clean_email}",
         "order": "updated_at.desc,ticket_number.desc",
         "limit": str(lim),
     }
@@ -134,7 +146,7 @@ def get_ticket_thread(
         params={
             "select": "id,ticket_number,submitter_email,operator_id,category,module_context,source,title,description,status,email_subscribed,created_at,updated_at,edited_at,closed_at",
             "ticket_number": f"eq.{int(ticket_number)}",
-            "submitter_email": f"ilike.{clean_email}",
+            "submitter_email": f"eq.{clean_email}",
             "limit": "1",
         },
         client=client,
@@ -144,12 +156,13 @@ def get_ticket_thread(
     if not rows:
         return None
     ticket = _sanitize_ticket(rows[0])
+    safe_tid = _assert_safe_uuid(ticket["id"], "ticket_id")
     c_resp = _rest_request(
         "GET",
         "client_ticket_comments",
         params={
             "select": "id,ticket_id,author_email,author_role,source,body,created_at,updated_at,edited_at",
-            "ticket_id": f"eq.{ticket['id']}",
+            "ticket_id": f"eq.{safe_tid}",
             "order": "created_at.asc",
         },
         client=client,
@@ -183,7 +196,7 @@ def create_ticket(
         "client_tickets",
         params={
             "select": "id",
-            "submitter_email": f"ilike.{clean_email}",
+            "submitter_email": f"eq.{clean_email}",
             "created_at": f"gt.{_one_hour_ago_iso()}",
         },
         client=client,
@@ -231,14 +244,14 @@ def reply_ticket(
     thread = get_ticket_thread(clean_email, ticket_number, client=client)
     if not thread:
         raise LookupError(f"Ticket #{ticket_number} not found for your account.")
-    ticket_id = thread["ticket"]["id"]
+    ticket_id = _assert_safe_uuid(thread["ticket"]["id"], "ticket_id")
 
     rate_resp = _rest_request(
         "GET",
         "client_ticket_comments",
         params={
             "select": "id",
-            "author_email": f"ilike.{clean_email}",
+            "author_email": f"eq.{clean_email}",
             "created_at": f"gt.{_one_hour_ago_iso()}",
         },
         client=client,
@@ -286,6 +299,7 @@ def edit_ticket_comment(
     cid = (comment_id or "").strip()
     if not cid or not clean_body:
         raise ValueError("Both 'comment_id' and 'body' are required.")
+    cid = _assert_safe_uuid(cid, "comment_id")
 
     c_resp = _rest_request(
         "GET",
@@ -293,7 +307,7 @@ def edit_ticket_comment(
         params={
             "select": "id,ticket_id,author_email,github_comment_id",
             "id": f"eq.{cid}",
-            "author_email": f"ilike.{clean_email}",
+            "author_email": f"eq.{clean_email}",
             "limit": "1",
         },
         client=client,
@@ -303,6 +317,7 @@ def edit_ticket_comment(
     if not rows:
         raise LookupError("Comment not found or owned by another seat.")
     comment_row = rows[0]
+    parent_tid = _assert_safe_uuid(comment_row["ticket_id"], "ticket_id")
 
     # Verify parent ticket belongs to the same subscriber email
     t_resp = _rest_request(
@@ -310,8 +325,8 @@ def edit_ticket_comment(
         "client_tickets",
         params={
             "select": "id",
-            "id": f"eq.{comment_row['ticket_id']}",
-            "submitter_email": f"ilike.{clean_email}",
+            "id": f"eq.{parent_tid}",
+            "submitter_email": f"eq.{clean_email}",
             "limit": "1",
         },
         client=client,
@@ -353,7 +368,7 @@ def close_ticket(
         params={
             "select": "id,github_issue_number",
             "ticket_number": f"eq.{int(ticket_number)}",
-            "submitter_email": f"ilike.{clean_email}",
+            "submitter_email": f"eq.{clean_email}",
             "limit": "1",
         },
         client=client,
@@ -363,6 +378,7 @@ def close_ticket(
     if not rows:
         raise LookupError(f"Ticket #{ticket_number} not found for your account.")
     row = rows[0]
+    safe_tid = _assert_safe_uuid(row["id"], "ticket_id")
     now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
     patch_body: dict[str, Any] = {
         "status": "CLOSED",
@@ -374,7 +390,7 @@ def close_ticket(
     upd = _rest_request(
         "PATCH",
         "client_tickets",
-        params={"id": f"eq.{row['id']}"},
+        params={"id": f"eq.{safe_tid}"},
         json_body=patch_body,
         prefer="return=representation",
         client=client,

@@ -75,6 +75,9 @@ app = Server("leaddeeds-mcp")
 operator_email_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "operator_email", default=None
 )
+operator_readonly_var: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "operator_readonly", default=False
+)
 
 # Positive subscriber column allowlist (#586: full public-record module, permit,
 # license, corporate, UCC, LoopNet, and News transparency; internal system columns
@@ -246,9 +249,9 @@ SAFE_MASTER_COLUMNS: tuple[str, ...] = (
 )
 
 SAFE_MASTER_COLUMNS_SET = frozenset(c.lower() for c in SAFE_MASTER_COLUMNS)
-RAW_QUERY_ALLOWED_MASTER_COLUMNS = SAFE_MASTER_COLUMNS_SET | {"muted", "in_contract_territory"}
+RAW_QUERY_ALLOWED_MASTER_COLUMNS = SAFE_MASTER_COLUMNS_SET | {"muted"}
 SAFE_DOSSIER_COLUMNS_SET = frozenset({"date", "markdown_content"})
-RAW_QUERY_ALLOWED_DOSSIER_COLUMNS = SAFE_DOSSIER_COLUMNS_SET | {"emailed"}
+RAW_QUERY_ALLOWED_DOSSIER_COLUMNS = SAFE_DOSSIER_COLUMNS_SET
 ALLOWED_TABLES = frozenset({"master_leads", "daily_dossiers"})
 
 _ALLOWED_SQLITE_ACTIONS = {
@@ -273,8 +276,8 @@ def _get_signing_secret() -> str:
     )
 
 
-def verify_ai_token(token: str) -> str | None:
-    """Verify HMAC-SHA256 ai-database token; fails closed when secret is unset."""
+def verify_ai_token_claims(token: str) -> dict[str, Any] | None:
+    """Verify HMAC-SHA256 ai-database token and return `{email, read_only}`; fails closed when secret is unset."""
     try:
         secret = _get_signing_secret()
         if not secret or not token or not isinstance(token, str) or "." not in token:
@@ -309,9 +312,18 @@ def verify_ai_token(token: str) -> str | None:
             return None
         if int(time.time()) > int(exp):
             return None
-        return raw_email.strip().lower()
+        return {
+            "email": raw_email.strip().lower(),
+            "read_only": bool(payload.get("ro") is True),
+        }
     except Exception:
         return None
+
+
+def verify_ai_token(token: str) -> str | None:
+    """Verify HMAC-SHA256 ai-database token; fails closed when secret is unset."""
+    claims = verify_ai_token_claims(token)
+    return str(claims["email"]) if claims else None
 
 
 def _get_workspaces_root() -> Path:
@@ -335,6 +347,10 @@ def get_db_path(email: str) -> str:
     clean_email = (email or "").strip().lower()
     if not clean_email:
         raise ValueError("Missing operator email")
+
+    _, is_inactive_or_legacy = billing_guard.resolve_operator_seat_context(clean_email)
+    if is_inactive_or_legacy:
+        raise ValueError("Inactive or decommissioned operator seat")
 
     workspaces_root = _get_workspaces_root()
     candidates: list[str] = []
@@ -388,7 +404,105 @@ def _get_table_columns(db_path: str, table_name: str) -> set[str]:
         conn.close()
 
 
-def _make_sqlite_authorizer(raw_user_query: bool):
+def _tokenize_and_strip_sqlite_comments(raw_sql: str) -> tuple[str, str, int]:
+    """Strip SQLite `--` and `/*...*/` comments using a real lexer (#797 P0-04).
+
+    Returns `(comment_stripped_sql, code_only_sql_without_string_literals, unquoted_semicolon_count)`.
+    Raises `ValueError` on unterminated quotes, identifiers, or block comments.
+    """
+    out: list[str] = []
+    code_only: list[str] = []
+    semicolons = 0
+    n = len(raw_sql)
+    i = 0
+
+    while i < n:
+        ch = raw_sql[i]
+        nxt = raw_sql[i + 1] if (i + 1) < n else ""
+
+        if ch == "-" and nxt == "-":
+            i += 2
+            while i < n and raw_sql[i] != "\n":
+                i += 1
+            out.append("\n" if i < n else " ")
+            code_only.append("\n" if i < n else " ")
+            if i < n:
+                i += 1
+            continue
+
+        if ch == "/" and nxt == "*":
+            end_idx = raw_sql.find("*/", i + 2)
+            if end_idx == -1:
+                raise ValueError("Unterminated SQL block comment.")
+            out.append(" ")
+            code_only.append(" ")
+            i = end_idx + 2
+            continue
+
+        if ch in ("'", '"', "`"):
+            quote = ch
+            start = i
+            i += 1
+            closed = False
+            while i < n:
+                if raw_sql[i] == quote:
+                    if (i + 1) < n and raw_sql[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                raise ValueError("Unterminated SQL literal or quoted identifier.")
+            tok = raw_sql[start:i]
+            out.append(tok)
+            if quote == "'":
+                code_only.append(" '' ")
+            else:
+                code_only.append(tok)
+            continue
+
+        if ch == "[":
+            end_idx = raw_sql.find("]", i + 1)
+            if end_idx == -1:
+                raise ValueError("Unterminated SQL bracket identifier.")
+            tok = raw_sql[i : end_idx + 1]
+            out.append(tok)
+            code_only.append(tok)
+            i = end_idx + 1
+            continue
+
+        if ch == ";":
+            semicolons += 1
+        out.append(ch)
+        code_only.append(ch)
+        i += 1
+
+    return "".join(out), "".join(code_only), semicolons
+
+
+def _quote_sqlite_ident(name: str) -> str:
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _build_master_temp_view_sql(physical_cols: list[str], cte_preds: list[str]) -> str:
+    proj_parts: list[str] = []
+    for col in physical_cols:
+        cl = col.lower()
+        qcol = _quote_sqlite_ident(col)
+        if cl == "muted":
+            proj_parts.append(f"'0' AS {qcol}")
+        elif cl == "in_contract_territory":
+            proj_parts.append(f"NULL AS {qcol}")
+        else:
+            proj_parts.append(qcol)
+    select_list = ", ".join(proj_parts) if proj_parts else "*"
+    where_sql = f" WHERE {' AND '.join(cte_preds)}" if cte_preds else ""
+    return f"CREATE TEMP VIEW master_leads AS SELECT {select_list} FROM main.master_leads{where_sql} LIMIT -1"
+
+
+def _make_sqlite_authorizer(raw_user_query: bool, *, enforce_master_temp_view: bool = False):
     def _authorizer(
         action: int,
         arg1: str | None,
@@ -408,13 +522,24 @@ def _make_sqlite_authorizer(raw_user_query: bool):
         if action == sqlite3.SQLITE_READ:
             tbl = (arg1 or "").lower()
             col = (arg2 or "").lower()
+            db = (dbname or "").lower()
+            src = (source or "").lower()
             if tbl.startswith("sqlite_") or tbl not in ALLOWED_TABLES:
                 return sqlite3.SQLITE_DENY
-            if raw_user_query and col:
-                if tbl == "master_leads" and col not in RAW_QUERY_ALLOWED_MASTER_COLUMNS:
-                    return sqlite3.SQLITE_IGNORE
-                if tbl == "daily_dossiers" and col not in RAW_QUERY_ALLOWED_DOSSIER_COLUMNS:
-                    return sqlite3.SQLITE_IGNORE
+            if raw_user_query:
+                # #797 P0-04: Direct or CTE reads against physical main.master_leads are forbidden;
+                # all raw SQL reads MUST flow through our filtered `TEMP VIEW master_leads`.
+                if enforce_master_temp_view and tbl == "master_leads" and db == "main" and src != "master_leads":
+                    return sqlite3.SQLITE_DENY
+                if col:
+                    if tbl == "master_leads":
+                        if db == "main" and src == "master_leads":
+                            if col not in (SAFE_MASTER_COLUMNS_SET | {"muted", "in_contract_territory"}):
+                                return sqlite3.SQLITE_IGNORE
+                        elif col not in RAW_QUERY_ALLOWED_MASTER_COLUMNS:
+                            return sqlite3.SQLITE_IGNORE
+                    if tbl == "daily_dossiers" and col not in RAW_QUERY_ALLOWED_DOSSIER_COLUMNS:
+                        return sqlite3.SQLITE_IGNORE
         return sqlite3.SQLITE_OK
 
     return _authorizer
@@ -473,7 +598,7 @@ def _scrub_row(
         out: dict[str, Any] = {}
         for k, v in raw_row.items():
             kl = k.lower()
-            if kl in disallowed_physical_cols or kl == "muted":
+            if kl in disallowed_physical_cols or kl in {"muted", "in_contract_territory"}:
                 continue
             out[k] = v
         return out
@@ -543,13 +668,17 @@ def _execute_sql(
     timeout_sec = _get_sql_timeout_sec()
     try:
         if raw_user_query:
-            stripped = (query or "").strip()
+            clean_sql, code_only_sql, _ = _tokenize_and_strip_sqlite_comments(query or "")
+            stripped = clean_sql.strip()
+            code_stripped = code_only_sql.strip()
             if stripped.endswith(";"):
                 stripped = stripped[:-1].strip()
+            if code_stripped.endswith(";"):
+                code_stripped = code_stripped[:-1].strip()
             if (
                 not stripped
-                or ";" in stripped
-                or not re.match(r"^\s*(SELECT|WITH)\b", stripped, re.IGNORECASE)
+                or ";" in code_stripped
+                or not re.match(r"^\s*(SELECT|WITH)\b", code_stripped, re.IGNORECASE)
             ):
                 return [
                     TextContent(
@@ -557,12 +686,11 @@ def _execute_sql(
                         text="SQL Error: Only single-statement read-only SELECT queries are permitted.",
                     )
                 ]
-            query = stripped
-            # #753: Block schema-qualified references (main.master_leads / temp.*)
-            # that would bypass muted='1' or in_contract_territory=1 CTE enforcement.
+            # #753 / #797 P0-04: Block schema-qualified references (main.master_leads / temp.*)
+            # AFTER stripping `--` and `/*...*/` comments so `main/**/.master_leads` never slips past.
             if re.search(
                 r'(?:\bmain\b|"main"|`main`|\[main\]|\btemp\b|"temp"|`temp`|\[temp\])\s*\.',
-                query,
+                code_stripped,
                 re.IGNORECASE,
             ):
                 return [
@@ -571,10 +699,20 @@ def _execute_sql(
                         text="SQL Error: Schema-qualified table references (main./temp.) are not permitted.",
                     )
                 ]
-            if not re.search(r"\blimit\b", query, re.IGNORECASE):
-                query = f"{query} LIMIT 100"
+            if not re.search(r"\blimit\b", code_stripped, re.IGNORECASE):
+                stripped = f"{stripped} LIMIT 100"
+            query = stripped
+            if bool(re.search(r"\bdaily_dossiers\b", code_stripped, re.IGNORECASE)) and not bool(
+                re.search(r"\bmaster_leads\b", code_stripped, re.IGNORECASE)
+            ):
+                is_dossier = True
 
-        master_cols = {c.lower() for c in _get_table_columns(db_path, "master_leads")}
+        ordered_master_cols = (
+            list(_get_table_columns(db_path, "master_leads"))
+            if os.path.exists(db_path)
+            else []
+        )
+        master_cols = {c.lower() for c in ordered_master_cols}
         disallowed_physical_cols = master_cols - SAFE_MASTER_COLUMNS_SET
 
         cte_preds: list[str] = []
@@ -582,25 +720,6 @@ def _execute_sql(
             cte_preds.append("COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE')")
         if "in_contract_territory" in master_cols:
             cte_preds.append("COALESCE(CAST(in_contract_territory AS TEXT), '1') NOT IN ('0', 'false', 'FALSE')")
-
-        if (
-            raw_user_query
-            and not is_dossier
-            and cte_preds
-            and re.search(r"\bmaster_leads\b", query, re.IGNORECASE)
-            and "main.master_leads" not in query.lower()
-        ):
-            cte_body = (
-                f"master_leads AS (SELECT * FROM main.master_leads WHERE {' AND '.join(cte_preds)})"
-            )
-            m_rec = re.match(r"^(\s*WITH\s+RECURSIVE\s+)", query, re.IGNORECASE)
-            m_with = re.match(r"^(\s*WITH\s+)", query, re.IGNORECASE)
-            if m_rec:
-                query = f"{m_rec.group(1)}{cte_body}, {query[m_rec.end():]}"
-            elif m_with:
-                query = f"{m_with.group(1)}{cte_body}, {query[m_with.end():]}"
-            else:
-                query = f"WITH {cte_body} {query}"
 
         deadline = time.monotonic() + timeout_sec
 
@@ -614,10 +733,19 @@ def _execute_sql(
                     conn.enable_load_extension(False)
                 except Exception:
                     pass
+            enforce_temp_view = bool(raw_user_query and ordered_master_cols)
+            if enforce_temp_view:
+                conn.execute("PRAGMA temp_store = MEMORY")
+                conn.execute(_build_master_temp_view_sql(ordered_master_cols, cte_preds))
             conn.execute("PRAGMA query_only = ON")
             conn.row_factory = sqlite3.Row
             conn.set_progress_handler(_progress_guard, 2000)
-            conn.set_authorizer(_make_sqlite_authorizer(raw_user_query=raw_user_query))
+            conn.set_authorizer(
+                _make_sqlite_authorizer(
+                    raw_user_query=raw_user_query,
+                    enforce_master_temp_view=enforce_temp_view,
+                )
+            )
 
             cursor = conn.cursor()
             cursor.execute(query, params)
@@ -1096,6 +1224,19 @@ def _resolve_active_operator_email() -> str | None:
     return None
 
 
+def _resolve_active_operator_readonly() -> bool:
+    if operator_readonly_var.get():
+        return True
+    try:
+        req_ctx = app.request_context
+        req = getattr(req_ctx, "request", None)
+        if req is not None and hasattr(req, "scope"):
+            return bool(req.scope.get("aim_operator_readonly"))
+    except LookupError:
+        pass
+    return False
+
+
 @app.call_tool()
 async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
     args = arguments or {}
@@ -1108,6 +1249,24 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
             )
         ]
 
+    is_read_only = _resolve_active_operator_readonly()
+    billing_ent = await billing_guard.acheck_subscriber_billing_access(
+        operator_email,
+        read_only=is_read_only,
+    )
+    if not billing_ent.get("has_active_data_access"):
+        payload, code = billing_guard.build_billing_denied_payload(billing_ent)
+        return [
+            TextContent(
+                type="text",
+                text=(
+                    f"Error: HTTP {code} — {payload['error']} "
+                    f"(status={payload['billing_status']}, reason={payload['reason']}). "
+                    f"Reactivate at {payload['reactivate_url']}"
+                ),
+            )
+        ]
+
     if name in {
         "create_ticket",
         "list_tickets",
@@ -1116,6 +1275,18 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
         "edit_ticket_comment",
         "close_ticket",
     }:
+        if is_read_only and name in {
+            "create_ticket",
+            "reply_ticket",
+            "edit_ticket_comment",
+            "close_ticket",
+        }:
+            return [
+                TextContent(
+                    type="text",
+                    text="Error: HTTP 403 — Read-Safe Admin Mirror is strictly read-only; support ticket mutations are disabled.",
+                )
+            ]
         op_id = _sanitize_workspace_id(re.sub(r"[^a-zA-Z0-9]", "_", operator_email))
         try:
             from core.identity import resolve_workspace_id_for_email  # type: ignore
@@ -1181,20 +1352,6 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
                 return [TextContent(type="text", text=json.dumps({"ok": True, "ticket": res}, indent=2))]
         except Exception as exc:
             return [TextContent(type="text", text=json.dumps({"ok": False, "error": str(exc)}))]
-
-    billing_ent = await billing_guard.acheck_subscriber_billing_access(operator_email)
-    if not billing_ent.get("has_active_data_access"):
-        payload, code = billing_guard.build_billing_denied_payload(billing_ent)
-        return [
-            TextContent(
-                type="text",
-                text=(
-                    f"Error: HTTP {code} — {payload['error']} "
-                    f"(status={payload['billing_status']}, reason={payload['reason']}). "
-                    f"Reactivate at {payload['reactivate_url']}"
-                ),
-            )
-        ]
 
     try:
         db_path = get_db_path(operator_email)
@@ -1447,7 +1604,7 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
 
 _TRANSPORT_SECURITY = TransportSecuritySettings(enable_dns_rebinding_protection=False)
 sse = SseServerTransport("/messages", security_settings=_TRANSPORT_SECURITY)
-_SSE_SESSION_TENANTS: dict[str, str] = {}
+_SSE_SESSION_TENANTS: dict[str, tuple[str, bool]] = {}
 _SESSION_ID_RE = re.compile(r"session_id=([0-9a-fA-F-]+)")
 
 
@@ -1469,16 +1626,19 @@ def _extract_bearer_token(auth_header: str) -> str:
 
 async def handle_sse(request):
     token = _extract_bearer_token(request.headers.get("Authorization", ""))
-    email = verify_ai_token(token)
-    if not email:
+    claims = verify_ai_token_claims(token)
+    if not claims:
         return JSONResponse({"error": "Unauthorized. Invalid API Key."}, status_code=401)
+    email = str(claims["email"])
+    is_ro = bool(claims["read_only"])
 
-    billing_ent = await billing_guard.acheck_subscriber_billing_access(email)
+    billing_ent = await billing_guard.acheck_subscriber_billing_access(email, read_only=is_ro)
     if not billing_ent.get("has_active_data_access"):
         payload, code = billing_guard.build_billing_denied_payload(billing_ent)
         return JSONResponse(payload, status_code=code)
 
-    operator_email_var.set(email)
+    tok_em = operator_email_var.set(email)
+    tok_ro = operator_readonly_var.set(is_ro)
     bound_sid_holder: list[str] = []
 
     async def _capturing_send(message):
@@ -1491,13 +1651,15 @@ async def handle_sse(request):
                     norm_sid = _normalize_session_hex(m.group(1))
                     if norm_sid:
                         bound_sid_holder.append(norm_sid)
-                        _SSE_SESSION_TENANTS[norm_sid] = email
+                        _SSE_SESSION_TENANTS[norm_sid] = (email, is_ro)
         await request._send(message)
 
     try:
         async with sse.connect_sse(request.scope, request.receive, _capturing_send) as streams:
             await app.run(streams[0], streams[1], app.create_initialization_options())
     finally:
+        operator_email_var.reset(tok_em)
+        operator_readonly_var.reset(tok_ro)
         for sid in bound_sid_holder:
             _SSE_SESSION_TENANTS.pop(sid, None)
     return Response()
@@ -1518,17 +1680,21 @@ class AsgiWrapper:
             qs = parse_qs((scope.get("query_string") or b"").decode("latin-1"))
             raw_sid = (qs.get("session_id") or [""])[0]
             norm_sid = _normalize_session_hex(raw_sid)
-            bound_email = _SSE_SESSION_TENANTS.get(norm_sid) if norm_sid else None
+            bound_entry = _SSE_SESSION_TENANTS.get(norm_sid) if norm_sid else None
+            bound_email = bound_entry[0] if isinstance(bound_entry, tuple) else bound_entry
+            bound_ro = bool(bound_entry[1]) if isinstance(bound_entry, tuple) else False
 
             if "authorization" in headers:
                 token = _extract_bearer_token(headers["authorization"])
-                token_email = verify_ai_token(token)
-                if not token_email:
+                claims = verify_ai_token_claims(token)
+                if not claims:
                     resp = JSONResponse(
                         {"error": "Unauthorized. Invalid API Key."}, status_code=401
                     )
                     await resp(scope, receive, send)
                     return
+                token_email = str(claims["email"])
+                token_ro = bool(claims["read_only"])
                 if bound_email and token_email != bound_email:
                     resp = JSONResponse(
                         {"error": "Forbidden. Session belongs to a different tenant."},
@@ -1536,13 +1702,16 @@ class AsgiWrapper:
                     )
                     await resp(scope, receive, send)
                     return
-                billing_ent = await billing_guard.acheck_subscriber_billing_access(token_email)
+                billing_ent = await billing_guard.acheck_subscriber_billing_access(
+                    token_email, read_only=token_ro or bound_ro
+                )
                 if not billing_ent.get("has_active_data_access"):
                     payload, code = billing_guard.build_billing_denied_payload(billing_ent)
                     resp = JSONResponse(payload, status_code=code)
                     await resp(scope, receive, send)
                     return
                 operator_email_var.set(token_email)
+                operator_readonly_var.set(token_ro or bound_ro)
             elif norm_sid:
                 if not bound_email:
                     resp = JSONResponse(
@@ -1551,17 +1720,20 @@ class AsgiWrapper:
                     )
                     await resp(scope, receive, send)
                     return
-                billing_ent = await billing_guard.acheck_subscriber_billing_access(bound_email)
+                billing_ent = await billing_guard.acheck_subscriber_billing_access(
+                    bound_email, read_only=bound_ro
+                )
                 if not billing_ent.get("has_active_data_access"):
                     payload, code = billing_guard.build_billing_denied_payload(billing_ent)
                     resp = JSONResponse(payload, status_code=code)
                     await resp(scope, receive, send)
                     return
                 operator_email_var.set(bound_email)
+                operator_readonly_var.set(bound_ro)
         await self.app(scope, receive, send)
 
 
-_MCP_HTTP_SESSION_TENANTS: dict[str, str] = {}
+_MCP_HTTP_SESSION_TENANTS: dict[str, tuple[str, bool]] = {}
 _ACTIVE_STREAMABLE_MANAGER: list[StreamableHTTPSessionManager] = []
 
 
@@ -1591,15 +1763,19 @@ class StreamableHttpAuthDispatcher:
                     for k, v in scope.get("headers", [])
                 }
                 token = _extract_bearer_token(headers.get("authorization", ""))
-                email = verify_ai_token(token)
-                if not email:
+                claims = verify_ai_token_claims(token)
+                if not claims:
                     resp = JSONResponse(
                         {"error": "Unauthorized. Invalid API Key."}, status_code=401
                     )
                     await resp(scope, receive, send)
                     return
+                email = str(claims["email"])
+                is_ro = bool(claims["read_only"])
 
-                billing_ent = await billing_guard.acheck_subscriber_billing_access(email)
+                billing_ent = await billing_guard.acheck_subscriber_billing_access(
+                    email, read_only=is_ro
+                )
                 if not billing_ent.get("has_active_data_access"):
                     payload, code = billing_guard.build_billing_denied_payload(billing_ent)
                     resp = JSONResponse(payload, status_code=code)
@@ -1608,7 +1784,8 @@ class StreamableHttpAuthDispatcher:
 
                 mcp_sid = (headers.get("mcp-session-id") or "").strip()
                 if mcp_sid:
-                    bound = _MCP_HTTP_SESSION_TENANTS.get(mcp_sid)
+                    bound_entry = _MCP_HTTP_SESSION_TENANTS.get(mcp_sid)
+                    bound = bound_entry[0] if isinstance(bound_entry, tuple) else bound_entry
                     if bound and bound != email:
                         resp = JSONResponse(
                             {"error": "Forbidden. MCP session belongs to a different tenant."},
@@ -1626,7 +1803,9 @@ class StreamableHttpAuthDispatcher:
                     return
 
                 scope["aim_operator_email"] = email
+                scope["aim_operator_readonly"] = is_ro
                 tok_reset = operator_email_var.set(email)
+                ro_reset = operator_readonly_var.set(is_ro)
                 method = (scope.get("method") or "POST").upper()
 
                 async def _capturing_mcp_send(message):
@@ -1638,7 +1817,7 @@ class StreamableHttpAuthDispatcher:
                                     if method == "DELETE":
                                         _MCP_HTTP_SESSION_TENANTS.pop(new_sid, None)
                                     else:
-                                        _MCP_HTTP_SESSION_TENANTS[new_sid] = email
+                                        _MCP_HTTP_SESSION_TENANTS[new_sid] = (email, is_ro)
                     await send(message)
 
                 try:
@@ -1649,6 +1828,7 @@ class StreamableHttpAuthDispatcher:
                         _MCP_HTTP_SESSION_TENANTS.pop(mcp_sid, None)
                 finally:
                     operator_email_var.reset(tok_reset)
+                    operator_readonly_var.reset(ro_reset)
                 return
 
         await self.inner_app(scope, receive, send)

@@ -33,6 +33,10 @@ class TestConvictionOrdering(unittest.TestCase):
         )
         self._env_patch.start()
         self.addCleanup(self._env_patch.stop)
+        server.billing_guard.set_default_row_fetcher_for_tests(
+            lambda em: {"row": {"email": em, "billing_status": "ACTIVE"}, "tos_accepted": True}
+        )
+        self.addCleanup(lambda: server.billing_guard.set_default_row_fetcher_for_tests(None))
         server.billing_guard.clear_billing_cache()
 
     def tearDown(self) -> None:

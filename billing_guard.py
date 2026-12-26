@@ -1,31 +1,42 @@
-"""Layer-2 Subscriber Billing Entitlement Guard for LeadDeeds MCP (Issue #11 / LD-045).
+"""Layer-2 Subscriber Billing & ToS Entitlement Guard for LeadDeeds MCP (Issues #11, #780, #797 / LD-107).
 
 Ensures 365-day `ai-database` HMAC bearer tokens cannot query `/sse`, `/messages`, `/mcp`,
-or database tools once a subscriber's `public.subscriber_billing` record transitions to
-expired `PILOT_FREE`, `CANCELED` (past `current_period_end`), `PAST_DUE` (past `grace_until`),
-`PAUSED`, or `SUSPENDED`.
+ticket tools, or database tools once a subscriber's `public.subscriber_billing` record transitions
+to expired `PILOT_FREE`, `CANCELED` (past `current_period_end`), `PAST_DUE` (past `grace_until`),
+`PAUSED`, or `SUSPENDED` — or when parent-seat billing is locked, the seat is a decommissioned
+`legacy_email` / inactive operator, ToS acceptance is missing, or billing configuration is down.
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 import httpx
 
 DEFAULT_ADMIN_EMAILS = frozenset({"brianv1981@gmail.com", "bvasquez@skorbane.com"})
+INACTIVE_OPERATOR_STATUSES = frozenset(
+    {"paused", "disabled", "archived", "suspended", "decommissioned", "revoked"}
+)
+CURRENT_TOS_VERSION = "2026-12-11-v2.3-mtm"
 JOSHUA_STANDARD_MONTHLY_QUOTA = 250
 JOSHUA_POWER_PACK_MONTHLY_QUOTA = 2000
 DEFAULT_CACHE_TTL_SEC = 60.0
-STALE_ERROR_GRACE_SEC = 300.0
 
 _BILLING_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_REGISTRY_CACHE: dict[str, Any] | None = None
+_REGISTRY_MTIME: float | None = None
 
 
 def clear_billing_cache() -> None:
+    global _REGISTRY_CACHE, _REGISTRY_MTIME
     _BILLING_CACHE.clear()
+    _REGISTRY_CACHE = None
+    _REGISTRY_MTIME = None
 
 
 def _admin_email_set() -> set[str]:
@@ -39,13 +50,151 @@ def _admin_email_set() -> set[str]:
     return admins
 
 
+def _is_inactive_operator_status(status: Any) -> bool:
+    return str(status or "").strip().lower() in INACTIVE_OPERATOR_STATUSES
+
+
+def _resolve_default_registry_path() -> Path | None:
+    env_ld = (os.environ.get("AIM_LD_ROOT") or "").strip()
+    candidates: list[Path] = []
+    if env_ld:
+        candidates.append(Path(env_ld) / "data" / "operators" / "registry.json")
+    mcp_root = Path(__file__).resolve().parent
+    candidates.append(mcp_root.parent / "aim-ld" / "data" / "operators" / "registry.json")
+    candidates.append(Path.home() / "aim-ld" / "data" / "operators" / "registry.json")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def load_operators_registry(path: Path | None = None) -> dict[str, Any]:
+    global _REGISTRY_CACHE, _REGISTRY_MTIME
+    reg_path = path if path is not None else _resolve_default_registry_path()
+    if reg_path is None or not reg_path.is_file():
+        return {"operators": {}}
+    try:
+        mtime = reg_path.stat().st_mtime
+        if path is None and _REGISTRY_CACHE is not None and _REGISTRY_MTIME == mtime:
+            return _REGISTRY_CACHE
+        data = json.loads(reg_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {"operators": {}}
+        data.setdefault("operators", {})
+        if path is None:
+            _REGISTRY_CACHE = data
+            _REGISTRY_MTIME = mtime
+        return data
+    except Exception:
+        return {"operators": {}}
+
+
+def resolve_operator_seat_context(
+    email: str,
+    *,
+    registry: dict[str, Any] | None = None,
+) -> tuple[list[str], bool]:
+    """Return `(parent_emails, is_inactive_or_legacy)` for `email` from `registry.json`."""
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        return [], False
+
+    reg = registry if registry is not None else load_operators_registry()
+    operators = (reg or {}).get("operators") or {}
+    if not isinstance(operators, dict):
+        return [], False
+
+    matched_meta: dict[str, Any] | None = None
+    matched_oid = ""
+    matched_inactive_or_legacy = False
+
+    for oid, meta in operators.items():
+        if not isinstance(meta, dict):
+            continue
+        active_emails = [
+            str(e or "").strip().lower()
+            for e in (meta.get("emails") or [])
+            if str(e or "").strip()
+        ]
+        if clean_email in active_emails:
+            if _is_inactive_operator_status(meta.get("status")):
+                matched_inactive_or_legacy = True
+                continue
+            matched_oid = str(oid)
+            matched_meta = meta
+            break
+
+    if matched_meta is None:
+        for meta in operators.values():
+            if not isinstance(meta, dict):
+                continue
+            legacy_emails = [
+                str(e or "").strip().lower()
+                for e in (meta.get("legacy_emails") or [])
+                if str(e or "").strip()
+            ]
+            if clean_email in legacy_emails:
+                matched_inactive_or_legacy = True
+                break
+        return [], matched_inactive_or_legacy
+
+    parent_id = str(matched_meta.get("parent_operator_id") or matched_oid).strip()
+    parent_meta = operators.get(parent_id) if isinstance(operators.get(parent_id), dict) else None
+    if parent_meta and _is_inactive_operator_status(parent_meta.get("status")):
+        return [], True
+
+    parent_emails: list[str] = []
+    if parent_meta:
+        for pe in parent_meta.get("emails") or []:
+            clean_pe = str(pe or "").strip().lower()
+            if clean_pe and clean_pe != clean_email and clean_pe not in parent_emails:
+                parent_emails.append(clean_pe)
+    elif matched_oid == parent_id:
+        for pe in matched_meta.get("emails") or []:
+            clean_pe = str(pe or "").strip().lower()
+            if clean_pe and clean_pe != clean_email and clean_pe not in parent_emails:
+                parent_emails.append(clean_pe)
+
+    return parent_emails, False
+
+
+def resolve_parent_billing_context(
+    email: str,
+    billing_rows: dict[str, dict[str, Any]] | None = None,
+    *,
+    registry: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    clean_email = (email or "").strip().lower()
+    parent_emails, is_inactive_or_legacy = resolve_operator_seat_context(
+        clean_email, registry=registry
+    )
+    if is_inactive_or_legacy or not billing_rows:
+        return None, is_inactive_or_legacy
+
+    chosen_parent_row: dict[str, Any] | None = None
+    for pe in parent_emails:
+        cand = billing_rows.get(pe)
+        if not cand:
+            continue
+        if chosen_parent_row is None:
+            chosen_parent_row = cand
+        else:
+            cand_ent = evaluate_billing_row(clean_email, cand, registry={"operators": {}})
+            if not cand_ent.get("has_active_data_access"):
+                chosen_parent_row = cand
+                break
+    return chosen_parent_row, False
+
+
 def compute_joshua_monthly_quota(
     *,
     power_pack_active: bool = False,
     bonus_queries: int = 0,
+    seat_count: int = 1,
 ) -> int:
+    seats = max(1, int(seat_count or 1))
     base = JOSHUA_POWER_PACK_MONTHLY_QUOTA if power_pack_active else JOSHUA_STANDARD_MONTHLY_QUOTA
-    return base + max(0, int(bonus_queries or 0))
+    return (base * seats) + max(0, int(bonus_queries or 0))
 
 
 def compute_extension_bonus_queries(days: int, *, power_pack_active: bool = False) -> int:
@@ -65,8 +214,8 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
     if not s:
         return None
     try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        dt_val = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt_val if dt_val.tzinfo else dt_val.replace(tzinfo=timezone.utc)
     except Exception:
         return None
 
@@ -76,16 +225,59 @@ def evaluate_billing_row(
     row: dict[str, Any] | None,
     *,
     now: datetime | None = None,
+    parent_row: dict[str, Any] | None = None,
+    billing_rows: dict[str, dict[str, Any]] | None = None,
+    registry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Pure two-layer billing evaluator matching `aim-ld/scripts/core/billing_entitlement.py` 1:1."""
     clean_email = (email or "").strip().lower()
     ts_now = now or datetime.now(timezone.utc)
+    admins = _admin_email_set()
+
+    effective_parent_row = parent_row
+    is_inactive_or_legacy = False
+    if clean_email and clean_email not in admins:
+        resolved_parent, is_inactive_or_legacy = resolve_parent_billing_context(
+            clean_email,
+            billing_rows,
+            registry=registry,
+        )
+        if effective_parent_row is None:
+            effective_parent_row = resolved_parent
+
+    if clean_email not in admins and is_inactive_or_legacy:
+        return {
+            "email": clean_email,
+            "status": "PAUSED",
+            "has_active_data_access": False,
+            "can_access_billing": True,
+            "is_pilot_pending_first_login": False,
+            "reason": "operator_inactive_or_legacy",
+            "joshua_power_pack_active": False,
+            "joshua_bonus_queries": 0,
+            "joshua_monthly_quota": JOSHUA_STANDARD_MONTHLY_QUOTA,
+        }
+
+    if clean_email not in admins and effective_parent_row is not None:
+        if row is not None and str(row.get("billing_status") or "").strip().upper() == "SUSPENDED":
+            pass
+        else:
+            parent_ent = evaluate_billing_row(
+                clean_email,
+                effective_parent_row,
+                now=ts_now,
+                registry={"operators": {}},
+            )
+            if row is None or not parent_ent.get("has_active_data_access"):
+                return parent_ent
 
     power_pack = bool((row or {}).get("joshua_power_pack_active"))
     bonus_queries = max(0, int((row or {}).get("joshua_bonus_queries") or 0))
+    seat_count = max(1, int((row or {}).get("seat_count") or 1))
     quota_limit = compute_joshua_monthly_quota(
         power_pack_active=power_pack,
         bonus_queries=bonus_queries,
+        seat_count=seat_count,
     )
     quota_fields = {
         "joshua_power_pack_active": power_pack,
@@ -93,7 +285,7 @@ def evaluate_billing_row(
         "joshua_monthly_quota": quota_limit,
     }
 
-    if clean_email in _admin_email_set():
+    if clean_email in admins:
         return {
             "email": clean_email,
             "status": "ADMIN",
@@ -116,6 +308,18 @@ def evaluate_billing_row(
         }
 
     status = str(row.get("billing_status") or "PAUSED").strip().upper()
+
+    # #780 / #797 P0-02: Hard SUSPENDED ALWAYS takes strict precedence over admin_comp_override.
+    if status == "SUSPENDED":
+        return {
+            "email": clean_email,
+            "status": "SUSPENDED",
+            "has_active_data_access": False,
+            "can_access_billing": True,
+            "is_pilot_pending_first_login": False,
+            "reason": "account_suspended",
+            **quota_fields,
+        }
 
     if bool(row.get("admin_comp_override")) or status == "ADMIN_COMP":
         return {
@@ -160,6 +364,18 @@ def evaluate_billing_row(
         }
 
     if status == "PILOT_FREE":
+        raw_pilot_exp = row.get("pilot_expires_at")
+        has_raw_pilot_exp = raw_pilot_exp is not None and str(raw_pilot_exp).strip() != ""
+        if has_raw_pilot_exp and pilot_exp is None:
+            return {
+                "email": clean_email,
+                "status": "PAUSED",
+                "has_active_data_access": False,
+                "can_access_billing": True,
+                "is_pilot_pending_first_login": False,
+                "reason": "pilot_expired",
+                **quota_fields,
+            }
         if is_pilot_pending:
             return {
                 "email": clean_email,
@@ -259,9 +475,10 @@ def _supabase_credentials() -> tuple[str, str]:
 
 
 async def _fetch_billing_row_async(clean_email: str) -> dict[str, Any] | None:
+    """Fetch exact lowercase `subscriber_billing` row (never PostgREST `ilike.` wildcards, #797 P0-03)."""
     base_url, key = _supabase_credentials()
     if not base_url or not key:
-        return None
+        raise RuntimeError("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY")
     endpoint = f"{base_url}/rest/v1/subscriber_billing"
     headers = {
         "apikey": key,
@@ -270,11 +487,11 @@ async def _fetch_billing_row_async(clean_email: str) -> dict[str, Any] | None:
     }
     params = {
         "select": (
-            "email,billing_status,pilot_duration_days,pilot_started_at,pilot_expires_at,"
+            "email,billing_status,seat_count,pilot_duration_days,pilot_started_at,pilot_expires_at,"
             "current_period_end,cancel_at_period_end,grace_until,admin_comp_override,"
             "admin_extension_until,joshua_power_pack_active,joshua_bonus_queries"
         ),
-        "email": f"ilike.{clean_email}",
+        "email": f"eq.{clean_email}",
         "limit": "1",
     }
     async with httpx.AsyncClient(timeout=8.0) as client:
@@ -286,19 +503,94 @@ async def _fetch_billing_row_async(clean_email: str) -> dict[str, Any] | None:
         return None
 
 
+_ORIG_FETCH_BILLING_ROW_ASYNC = _fetch_billing_row_async
+
+
+async def _fetch_user_tos_accepted_async(clean_email: str) -> bool:
+    """Verify current ToS acceptance in `public.users` using exact lowercase `eq.` filter."""
+    if clean_email in _admin_email_set():
+        return True
+    base_url, key = _supabase_credentials()
+    if not base_url or not key:
+        raise RuntimeError("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY")
+    endpoint = f"{base_url}/rest/v1/users"
+    headers = {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+    }
+    params = {
+        "select": "email,tos_accepted_at,tos_version",
+        "email": f"eq.{clean_email}",
+        "order": "tos_accepted_at.desc.nullslast",
+        "limit": "1",
+    }
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        resp = await client.get(endpoint, params=params, headers=headers)
+        resp.raise_for_status()
+        rows = resp.json()
+        if isinstance(rows, list) and rows:
+            r = rows[0]
+            return bool(r.get("tos_accepted_at")) and str(r.get("tos_version") or "") == CURRENT_TOS_VERSION
+        return False
+
+
+_DEFAULT_ROW_FETCHER: Callable[[str], Any] | None = None
+
+
+def set_default_row_fetcher_for_tests(fetcher: Callable[[str], Any] | None) -> None:
+    """Hermetic unit-test hook (never set in production runtime)."""
+    global _DEFAULT_ROW_FETCHER
+    _DEFAULT_ROW_FETCHER = fetcher
+
+
 async def acheck_subscriber_billing_access(
     email: str,
     *,
     cache_ttl_sec: float | None = None,
     row_fetcher: Callable[[str], Any] | None = None,
+    read_only: bool = False,
+    registry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return cached Layer-2 billing entitlement for `email`."""
+    """Return cached fail-closed Layer-2 billing + ToS entitlement for `email`."""
     clean_email = (email or "").strip().lower()
     if not clean_email:
-        return evaluate_billing_row("", {"billing_status": "PAUSED"})
+        return evaluate_billing_row("", {"billing_status": "PAUSED"}, registry={"operators": {}})
+
+    if read_only:
+        return {
+            "email": clean_email,
+            "status": "MIRROR_RO",
+            "has_active_data_access": True,
+            "can_access_billing": True,
+            "is_pilot_pending_first_login": False,
+            "read_only_mirror": True,
+            "reason": "admin_mirror_readonly",
+            "joshua_power_pack_active": False,
+            "joshua_bonus_queries": 0,
+            "joshua_monthly_quota": JOSHUA_STANDARD_MONTHLY_QUOTA,
+        }
 
     if clean_email in _admin_email_set():
-        return evaluate_billing_row(clean_email, None)
+        return evaluate_billing_row(clean_email, None, registry={"operators": {}})
+
+    reg = registry if registry is not None else load_operators_registry()
+    parent_emails, is_inactive_or_legacy = resolve_operator_seat_context(
+        clean_email, registry=reg
+    )
+    if is_inactive_or_legacy:
+        return {
+            "email": clean_email,
+            "status": "PAUSED",
+            "has_active_data_access": False,
+            "can_access_billing": True,
+            "is_pilot_pending_first_login": False,
+            "reason": "operator_inactive_or_legacy",
+            "http_status": 403,
+            "joshua_power_pack_active": False,
+            "joshua_bonus_queries": 0,
+            "joshua_monthly_quota": JOSHUA_STANDARD_MONTHLY_QUOTA,
+        }
 
     ttl = (
         float(os.environ.get("AIM_MCP_BILLING_CACHE_TTL_SEC") or DEFAULT_CACHE_TTL_SEC)
@@ -310,22 +602,64 @@ async def acheck_subscriber_billing_access(
     if cached is not None and (now_mono - cached[0]) < ttl:
         return cached[1]
 
-    fetcher = row_fetcher or _fetch_billing_row_async
+    effective_fetcher = row_fetcher or _DEFAULT_ROW_FETCHER
     base_url, key = _supabase_credentials()
-    if row_fetcher is None and (not base_url or not key):
-        return evaluate_billing_row(clean_email, None)
+    if effective_fetcher is None and (not base_url or not key):
+        return {
+            "email": clean_email,
+            "status": "BILLING_UNAVAILABLE",
+            "has_active_data_access": False,
+            "can_access_billing": True,
+            "reason": "billing_config_missing",
+            "http_status": 503,
+        }
 
     try:
-        maybe_coro = fetcher(clean_email)
-        row = await maybe_coro if hasattr(maybe_coro, "__await__") else maybe_coro
-        ent = evaluate_billing_row(clean_email, row)
+        fetch_fn = effective_fetcher or _fetch_billing_row_async
+        tos_accepted = True
+
+        async def _call_fetcher(target_em: str) -> tuple[dict[str, Any] | None, bool | None]:
+            maybe_coro = fetch_fn(target_em)
+            raw = await maybe_coro if hasattr(maybe_coro, "__await__") else maybe_coro
+            if isinstance(raw, dict) and ("row" in raw or "tos_accepted" in raw):
+                return raw.get("row"), (
+                    bool(raw["tos_accepted"]) if "tos_accepted" in raw else None
+                )
+            return raw, None
+
+        own_row, explicit_tos = await _call_fetcher(clean_email)
+        billing_rows: dict[str, dict[str, Any]] = {}
+        if own_row:
+            billing_rows[clean_email] = own_row
+
+        for pe in parent_emails:
+            p_row, _ = await _call_fetcher(pe)
+            if p_row:
+                billing_rows[pe] = p_row
+
+        ent = evaluate_billing_row(
+            clean_email,
+            own_row,
+            billing_rows=billing_rows,
+            registry=reg,
+        )
+        if ent.get("has_active_data_access"):
+            if explicit_tos is not None:
+                tos_accepted = explicit_tos
+            elif effective_fetcher is None and fetch_fn is _ORIG_FETCH_BILLING_ROW_ASYNC:
+                tos_accepted = await _fetch_user_tos_accepted_async(clean_email)
+            if not tos_accepted:
+                ent = {
+                    **ent,
+                    "status": "TOS_REQUIRED",
+                    "has_active_data_access": False,
+                    "tos_required": True,
+                    "reason": "tos_acceptance_required",
+                    "http_status": 403,
+                }
         _BILLING_CACHE[clean_email] = (now_mono, ent)
         return ent
     except Exception:
-        if cached is not None and (now_mono - cached[0]) < STALE_ERROR_GRACE_SEC:
-            return cached[1]
-        if os.environ.get("AIM_MCP_FAIL_OPEN_ON_BILLING_ERROR") == "1":
-            return evaluate_billing_row(clean_email, None)
         return {
             "email": clean_email,
             "status": "BILLING_UNAVAILABLE",
@@ -337,15 +671,27 @@ async def acheck_subscriber_billing_access(
 
 
 def build_billing_denied_payload(ent: dict[str, Any]) -> tuple[dict[str, Any], int]:
-    status_code = int(ent.get("http_status") or 402)
+    reason = str(ent.get("reason") or "account_paused")
+    if ent.get("http_status"):
+        status_code = int(ent["http_status"])
+    elif reason in ("tos_acceptance_required", "operator_inactive_or_legacy"):
+        status_code = 403
+    else:
+        status_code = 402
+
+    if status_code == 503:
+        err_msg = "Service temporarily unavailable while verifying subscription entitlement."
+    elif reason == "tos_acceptance_required":
+        err_msg = "Forbidden. Please sign in to https://www.leaddeeds.com/dashboard to accept the current Terms of Service before accessing MCP tools."
+    elif reason == "operator_inactive_or_legacy":
+        err_msg = "Forbidden. This operator seat has been deactivated or replaced."
+    else:
+        err_msg = "Payment Required. Active LeadDeeds subscription or pilot required for MCP database access."
+
     payload = {
-        "error": (
-            "Service temporarily unavailable while verifying subscription entitlement."
-            if status_code == 503
-            else "Payment Required. Active LeadDeeds subscription or pilot required for MCP database access."
-        ),
+        "error": err_msg,
         "billing_status": ent.get("status") or "PAUSED",
-        "reason": ent.get("reason") or "account_paused",
+        "reason": reason,
         "reactivate_url": "https://www.leaddeeds.com/dashboard/account#billing",
     }
     return payload, status_code

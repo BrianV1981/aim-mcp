@@ -49,6 +49,10 @@ class TestAimMcpSecurity(unittest.TestCase):
         )
         self._env_patch.start()
         self.addCleanup(self._env_patch.stop)
+        server.billing_guard.set_default_row_fetcher_for_tests(
+            lambda em: {"row": {"email": em, "billing_status": "ACTIVE"}, "tos_accepted": True}
+        )
+        self.addCleanup(lambda: server.billing_guard.set_default_row_fetcher_for_tests(None))
         server.billing_guard.clear_billing_cache()
 
     def tearDown(self) -> None:
@@ -394,13 +398,13 @@ class TestAimMcpSecurity(unittest.TestCase):
                 self.assertNotIn("sync_status", parsed["ticket"])
                 self.assertNotIn("github.com", parsed["ticket"]["description"])
 
-                # 2. list_tickets strictly queries ilike.alice@example.com
+                # 2. list_tickets strictly queries exact eq.alice@example.com (#797 P0-03)
                 m_list = mock.MagicMock()
                 m_list.json.return_value = []
                 m_rest.side_effect = [m_list]
                 await server.call_tool("list_tickets", {"status": "OPEN"})
                 call_kwargs = m_rest.call_args.kwargs
-                self.assertEqual(call_kwargs["params"]["submitter_email"], "ilike.alice@example.com")
+                self.assertEqual(call_kwargs["params"]["submitter_email"], "eq.alice@example.com")
 
         asyncio.run(_run())
 
@@ -997,6 +1001,7 @@ class TestAimMcpSecurity(unittest.TestCase):
 
         async def _run() -> None:
             server.billing_guard.clear_billing_cache()
+            server.billing_guard.set_default_row_fetcher_for_tests(None)
             with (
                 mock.patch.dict(
                     os.environ,
