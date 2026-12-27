@@ -48,20 +48,23 @@ def _load_env_fallbacks() -> None:
         load_dotenv = None
 
     for env_path in candidates:
-        if not env_path.is_file():
+        try:
+            if not env_path.is_file():
+                continue
+            if load_dotenv is not None:
+                load_dotenv(dotenv_path=str(env_path), override=False)
+            else:
+                for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if k and k not in os.environ:
+                        os.environ[k] = v
+        except OSError:
             continue
-        if load_dotenv is not None:
-            load_dotenv(dotenv_path=str(env_path), override=False)
-        else:
-            for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                line = raw_line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                k = k.strip()
-                v = v.strip().strip('"').strip("'")
-                if k and k not in os.environ:
-                    os.environ[k] = v
 
 
 _load_env_fallbacks()
@@ -247,13 +250,97 @@ SAFE_MASTER_COLUMNS: tuple[str, ...] = (
     "signal_modules",
     "date_discovered",
     "last_updated_date",
+    # WaaS, MFDV, Hospitality & Water-Permit Metadata (P1-23 lockstep with aim-connect/joshua_sql.py)
+    "waas_vertical",
+    "vertical",
+    "estimated_team_size",
+    "footprint_type",
+    "has_website",
+    "has_gbp",
+    "has_facebook",
+    "has_instagram",
+    "has_yelp",
+    "has_linkedin",
+    "is_startup_opportunity",
+    "suggested_domain",
+    "x_url",
+    "bluesky_url",
+    "youtube_url",
+    "threads_url",
+    "alignable_url",
+    "nextdoor_url",
+    "mfdv_segment",
+    "mfdv_badge",
+    "mfdv_angles",
+    "is_commissary_hub",
+    "commissary_address",
+    "commissary_tenant_count",
+    "hospitality_venue_type",
+    "hospitality_angles",
+    "venue_mode_badge",
+    "primary_status_code",
+    "secondary_status_code",
+    "license_expiry_date",
+    "last_inspection_date",
+    "multi_unit_flag",
+    "permit_id",
+    "facility_id",
+    "key_date",
+    "latest_signal_date",
+    "source_date",
+    "source_url",
+    "work_description",
+    "contractor_name",
+    "signal_date_cre",
+    "signal_tier",
+    "signal_delta_note",
 )
 
 SAFE_MASTER_COLUMNS_SET = frozenset(c.lower() for c in SAFE_MASTER_COLUMNS)
 RAW_QUERY_ALLOWED_MASTER_COLUMNS = SAFE_MASTER_COLUMNS_SET | {"muted"}
 SAFE_DOSSIER_COLUMNS_SET = frozenset({"date", "markdown_content"})
 RAW_QUERY_ALLOWED_DOSSIER_COLUMNS = SAFE_DOSSIER_COLUMNS_SET
-ALLOWED_TABLES = frozenset({"master_leads", "daily_dossiers"})
+SAFE_WATER_ORG_COLUMNS_SET = frozenset(
+    {
+        "org_id",
+        "org_name",
+        "entity_type",
+        "county",
+        "city",
+        "zip",
+        "address",
+        "official_website",
+        "official_phone",
+        "emergency_phone",
+        "permit_count",
+        "verification_status",
+        "contact_count",
+        "active_permits_json",
+    }
+)
+SAFE_WATER_CONTACT_COLUMNS_SET = frozenset(
+    {
+        "org_id",
+        "org_name",
+        "county",
+        "city",
+        "contact_key",
+        "contact_rank",
+        "full_name",
+        "role_title",
+        "department",
+        "email",
+        "phone",
+        "linkedin_url",
+        "bio_summary",
+        "source_url",
+        "source_type",
+        "is_active",
+    }
+)
+ALLOWED_TABLES = frozenset(
+    {"master_leads", "daily_dossiers", "water_crm_organizations", "water_crm_contacts"}
+)
 
 _ALLOWED_SQLITE_ACTIONS = {
     sqlite3.SQLITE_SELECT,
@@ -262,6 +349,11 @@ _ALLOWED_SQLITE_ACTIONS = {
 }
 if hasattr(sqlite3, "SQLITE_RECURSIVE"):
     _ALLOWED_SQLITE_ACTIONS.add(sqlite3.SQLITE_RECURSIVE)
+
+
+def _is_recursive_sql_allowed() -> bool:
+    raw = (os.environ.get("AIM_MCP_ALLOW_RECURSIVE_SQL") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def b64url_decode(s: str) -> bytes:
@@ -509,6 +601,8 @@ def _build_master_temp_views_sql(
 
 
 def _make_sqlite_authorizer(raw_user_query: bool, *, secret_master_view: str | None = None):
+    allow_recursive = (not raw_user_query) or _is_recursive_sql_allowed()
+    recursive_action = getattr(sqlite3, "SQLITE_RECURSIVE", None)
     sec_lower = (secret_master_view or "").lower()
     allowed_tables = ALLOWED_TABLES | ({sec_lower} if sec_lower else set())
 
@@ -519,6 +613,8 @@ def _make_sqlite_authorizer(raw_user_query: bool, *, secret_master_view: str | N
         dbname: str | None,
         source: str | None,
     ) -> int:
+        if recursive_action is not None and action == recursive_action and not allow_recursive:
+            return sqlite3.SQLITE_DENY
         if action not in _ALLOWED_SQLITE_ACTIONS:
             return sqlite3.SQLITE_DENY
 
@@ -554,6 +650,10 @@ def _make_sqlite_authorizer(raw_user_query: bool, *, secret_master_view: str | N
                         if col not in (RAW_QUERY_ALLOWED_MASTER_COLUMNS | {"in_contract_territory"}):
                             return sqlite3.SQLITE_IGNORE
                     if tbl == "daily_dossiers" and col not in RAW_QUERY_ALLOWED_DOSSIER_COLUMNS:
+                        return sqlite3.SQLITE_IGNORE
+                    if tbl == "water_crm_organizations" and col not in SAFE_WATER_ORG_COLUMNS_SET:
+                        return sqlite3.SQLITE_IGNORE
+                    if tbl == "water_crm_contacts" and col not in SAFE_WATER_CONTACT_COLUMNS_SET:
                         return sqlite3.SQLITE_IGNORE
         return sqlite3.SQLITE_OK
 
@@ -601,12 +701,25 @@ def _scrub_row(
     raw_user_query: bool,
     is_dossier: bool,
     disallowed_physical_cols: set[str],
+    table_hint: str = "master_leads",
 ) -> dict[str, Any]:
-    if is_dossier:
+    if is_dossier or table_hint == "daily_dossiers":
         return {
             k: v
             for k, v in raw_row.items()
             if k.lower() in SAFE_DOSSIER_COLUMNS_SET
+        }
+    if table_hint == "water_crm_organizations":
+        return {
+            k: v
+            for k, v in raw_row.items()
+            if k.lower() in SAFE_WATER_ORG_COLUMNS_SET
+        }
+    if table_hint == "water_crm_contacts":
+        return {
+            k: v
+            for k, v in raw_row.items()
+            if k.lower() in SAFE_WATER_CONTACT_COLUMNS_SET
         }
 
     if raw_user_query:
@@ -681,6 +794,7 @@ def _execute_sql(
     is_dossier: bool = False,
 ) -> list[TextContent]:
     timeout_sec = _get_sql_timeout_sec()
+    table_hint = "daily_dossiers" if is_dossier else "master_leads"
     try:
         if raw_user_query:
             clean_sql, code_only_sql, _ = _tokenize_and_strip_sqlite_comments(query or "")
@@ -720,6 +834,15 @@ def _execute_sql(
                 re.search(r"\bmaster_leads\b", code_stripped, re.IGNORECASE)
             ):
                 is_dossier = True
+                table_hint = "daily_dossiers"
+            elif bool(re.search(r"\bwater_crm_contacts\b", code_stripped, re.IGNORECASE)) and not bool(
+                re.search(r"\bmaster_leads\b", code_stripped, re.IGNORECASE)
+            ):
+                table_hint = "water_crm_contacts"
+            elif bool(re.search(r"\bwater_crm_organizations\b", code_stripped, re.IGNORECASE)) and not bool(
+                re.search(r"\bmaster_leads\b", code_stripped, re.IGNORECASE)
+            ):
+                table_hint = "water_crm_organizations"
 
         ordered_master_cols = (
             list(_get_table_columns(db_path, "master_leads"))
@@ -745,6 +868,11 @@ def _execute_sql(
             if hasattr(conn, "enable_load_extension"):
                 try:
                     conn.enable_load_extension(False)
+                except Exception:
+                    pass
+            if raw_user_query and hasattr(conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
+                try:
+                    conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2_000_000)
                 except Exception:
                     pass
             secret_view: str | None = None
@@ -773,6 +901,7 @@ def _execute_sql(
                     raw_user_query=raw_user_query,
                     is_dossier=is_dossier,
                     disallowed_physical_cols=disallowed_physical_cols,
+                    table_hint=table_hint,
                 )
                 for row in rows
             ]
@@ -871,7 +1000,7 @@ async def list_tools() -> list[Tool]:
             name="query_leaddeeds_database",
             description=(
                 "Executes a read-only SELECT query against your isolated subscriber territory "
-                "database (tables: master_leads, daily_dossiers). Always apply a LIMIT."
+                "database (tables: master_leads, daily_dossiers, water_crm_organizations, water_crm_contacts). Always apply a LIMIT."
             ),
             inputSchema={
                 "type": "object",
@@ -914,16 +1043,26 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="get_available_properties",
             description=(
-                "Returns currently available commercial real estate inventory in your territory. "
+                "Returns currently available commercial real estate inventory (including opt-in CRE_ACTIVE_LISTING rows) in your territory. "
                 "Use for commercial real estate brokerage or site-selection workflows."
             ),
-            inputSchema=_wrapper_filter_schema(),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    **_wrapper_filter_schema()["properties"],
+                    "include_cre_active_listings": {
+                        "type": "boolean",
+                        "description": "Defaults to true: include CRE_ACTIVE_LISTING rows alongside AVAILABLE_PROPERTY / WATCH_LOOPNET_ONLY.",
+                    },
+                },
+            },
         ),
         Tool(
             name="get_water_utility_leads",
             description=(
                 "Returns municipal and industrial water/wastewater infrastructure intelligence "
-                "for water-sector subscribers, ordered by lead score and discovery date."
+                "for water-sector subscribers, strictly scoped to water rows and ordered conviction-first "
+                "(conviction_tier then conviction_score 1-99), then lead score and discovery date."
             ),
             inputSchema=_wrapper_filter_schema(),
         ),
@@ -1066,8 +1205,12 @@ def _build_master_select_projection(
 def _describe_territory_schema_sync(db_path: str) -> dict[str, Any]:
     existing_master = _get_table_columns(db_path, "master_leads")
     existing_dossier = _get_table_columns(db_path, "daily_dossiers")
+    existing_water_orgs = _get_table_columns(db_path, "water_crm_organizations")
+    existing_water_contacts = _get_table_columns(db_path, "water_crm_contacts")
     safe_master = [c for c in SAFE_MASTER_COLUMNS if c in existing_master]
     safe_dossier = [c for c in ("date", "markdown_content") if c in existing_dossier]
+    safe_water_orgs = sorted(c for c in existing_water_orgs if c.lower() in SAFE_WATER_ORG_COLUMNS_SET)
+    safe_water_contacts = sorted(c for c in existing_water_contacts if c.lower() in SAFE_WATER_CONTACT_COLUMNS_SET)
 
     lead_count = 0
     cities: list[str] = []
@@ -1075,6 +1218,8 @@ def _describe_territory_schema_sync(db_path: str) -> dict[str, Any]:
     zips: list[str] = []
     dossier_count = 0
     latest_dossier_date = None
+    water_org_count = 0
+    water_contact_count = 0
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=_get_sql_timeout_sec())
     try:
@@ -1102,32 +1247,50 @@ def _describe_territory_schema_sync(db_path: str) -> dict[str, Any]:
                     bucket.extend(str(r[0]) for r in conn.execute(q).fetchall() if r[0])
 
         if existing_dossier and "date" in existing_dossier:
-            d_where = " WHERE COALESCE(emailed, 1) = 1" if "emailed" in existing_dossier else ""
+            # P1-23 (#801): Include both emailed=0 and emailed=1 dossiers; dedupe count by date.
             d_row = conn.execute(
-                f"SELECT COUNT(*), MAX(date) FROM daily_dossiers{d_where}"
+                "SELECT COUNT(DISTINCT date), MAX(date) FROM daily_dossiers"
             ).fetchone()
             if d_row:
                 dossier_count = int(d_row[0] or 0)
                 latest_dossier_date = d_row[1]
+
+        if existing_water_orgs:
+            wo_row = conn.execute("SELECT COUNT(*) FROM water_crm_organizations").fetchone()
+            water_org_count = int(wo_row[0] or 0) if wo_row else 0
+        if existing_water_contacts:
+            wc_where = " WHERE COALESCE(is_active, 1) = 1" if "is_active" in existing_water_contacts else ""
+            wc_row = conn.execute(f"SELECT COUNT(*) FROM water_crm_contacts{wc_where}").fetchone()
+            water_contact_count = int(wc_row[0] or 0) if wc_row else 0
     finally:
         conn.close()
 
-    return {
-        "tables": {
-            "master_leads": {
-                "columns": safe_master,
-                "active_lead_count": lead_count,
-                "sample_cities": cities,
-                "sample_counties": counties,
-                "sample_zips": zips,
-            },
-            "daily_dossiers": {
-                "columns": safe_dossier,
-                "dossier_count": dossier_count,
-                "latest_dossier_date": latest_dossier_date,
-            },
-        }
+    tables_out: dict[str, Any] = {
+        "master_leads": {
+            "columns": safe_master,
+            "active_lead_count": lead_count,
+            "sample_cities": cities,
+            "sample_counties": counties,
+            "sample_zips": zips,
+        },
+        "daily_dossiers": {
+            "columns": safe_dossier,
+            "dossier_count": dossier_count,
+            "latest_dossier_date": latest_dossier_date,
+        },
     }
+    if existing_water_orgs:
+        tables_out["water_crm_organizations"] = {
+            "columns": safe_water_orgs,
+            "organization_count": water_org_count,
+        }
+    if existing_water_contacts:
+        tables_out["water_crm_contacts"] = {
+            "columns": safe_water_contacts,
+            "active_contact_count": water_contact_count,
+        }
+
+    return {"tables": tables_out}
 
 
 def _append_standard_filters(
@@ -1410,8 +1573,13 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
                 )
             ]
         dossier_limit = max(1, min(int(args.get("limit", 5)), 25))
-        where_sql = " WHERE COALESCE(emailed, 1) = 1" if "emailed" in dossier_cols else ""
-        q = f"SELECT date, markdown_content FROM daily_dossiers{where_sql} ORDER BY date DESC LIMIT ?"
+        # P1-23 (#801): Return all published customer dossiers regardless of emailed flag (0 or 1),
+        # deduplicated by latest row per date so multi-contract seats never see duplicate dates.
+        q = (
+            "SELECT date, markdown_content FROM daily_dossiers "
+            "WHERE rowid IN (SELECT MAX(rowid) FROM daily_dossiers GROUP BY date) "
+            "ORDER BY date DESC LIMIT ?"
+        )
         return await asyncio.to_thread(
             _execute_sql, db_path, q, False, (dossier_limit,), True
         )
@@ -1433,7 +1601,14 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
     where_clauses: list[str] = []
     params: list[Any] = []
     _append_standard_filters(where_clauses, params, existing_cols, args)
-    if name in {"search_leads", "get_b2b_hot_leads", "get_startups", "get_direct_contacts"}:
+    if name in {
+        "search_leads",
+        "get_b2b_hot_leads",
+        "get_startups",
+        "get_direct_contacts",
+        "get_water_utility_leads",
+        "get_ownership_transfers",
+    }:
         _append_suppression_filters(where_clauses, existing_cols, args)
 
     if name == "search_leads":
@@ -1554,9 +1729,20 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
                     type="text", text="Query executed successfully. 0 rows returned."
                 )
             ]
-        where_clauses.append(
-            "priority_class IN ('AVAILABLE_PROPERTY', 'WATCH_LOOPNET_ONLY')"
-        )
+        include_cre = _query_bool_arg(args, "include_cre_active_listings", True)
+        if include_cre:
+            cre_preds = [
+                "priority_class IN ('AVAILABLE_PROPERTY', 'WATCH_LOOPNET_ONLY', 'CRE_ACTIVE_LISTING')"
+            ]
+            if "active_on_loopnet" in existing_cols:
+                cre_preds.append(
+                    "UPPER(COALESCE(CAST(active_on_loopnet AS TEXT), '')) IN ('1', 'TRUE', 'YES')"
+                )
+            where_clauses.append(f"({' OR '.join(cre_preds)})")
+        else:
+            where_clauses.append(
+                "priority_class IN ('AVAILABLE_PROPERTY', 'WATCH_LOOPNET_ONLY')"
+            )
         order_sql = _build_order_by(existing_cols, ("date_discovered",))
 
     elif name == "get_water_utility_leads":
@@ -1567,7 +1753,28 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
                     type="text", text="Query executed successfully. 0 rows returned."
                 )
             ]
-        order_sql = _build_order_by(existing_cols, ("lead_score", "date_discovered"))
+        water_row_preds: list[str] = []
+        for wc in ("impacted_utility", "sales_angle", "consultant_pitch"):
+            if wc in existing_cols:
+                water_row_preds.append(f"COALESCE(TRIM({wc}), '') != ''")
+        if "capacity_mgd" in existing_cols:
+            water_row_preds.append("COALESCE(TRIM(CAST(capacity_mgd AS TEXT)), '') != ''")
+        if "contract_name" in existing_cols:
+            water_row_preds.append("LOWER(COALESCE(contract_name, '')) LIKE '%water%'")
+        if "source_provenance" in existing_cols:
+            water_row_preds.append("UPPER(COALESCE(source_provenance, '')) LIKE '%WATER%'")
+        if "source" in existing_cols:
+            water_row_preds.append(
+                "(UPPER(COALESCE(source, '')) LIKE '%WATER%' "
+                "OR UPPER(COALESCE(source, '')) IN ('WAFR', 'WUP', 'ERP', 'SRF', 'PWS', 'SSO', 'BMAP', 'FLWMI', 'ECHO'))"
+            )
+        if water_row_preds:
+            where_clauses.append(f"({' OR '.join(water_row_preds)})")
+        order_sql = _build_order_by(
+            existing_cols,
+            ("lead_score", "date_discovered"),
+            extra_prefix=_conviction_order_prefix(existing_cols),
+        )
 
     elif name == "get_ownership_transfers":
         present_transfer_cols = [c for c in transfer_helper_cols if c in existing_cols]
@@ -1621,8 +1828,67 @@ async def call_tool(name: str, arguments: dict | None) -> list[TextContent]:
 
 _TRANSPORT_SECURITY = TransportSecuritySettings(enable_dns_rebinding_protection=False)
 sse = SseServerTransport("/messages", security_settings=_TRANSPORT_SECURITY)
-_SSE_SESSION_TENANTS: dict[str, tuple[str, bool]] = {}
+_SSE_SESSION_TENANTS: dict[str, tuple[str, bool, float]] = {}
 _SESSION_ID_RE = re.compile(r"session_id=([0-9a-fA-F-]+)")
+
+
+def _session_ttl_sec() -> float:
+    try:
+        return max(30.0, float(os.environ.get("AIM_MCP_SESSION_TTL_SEC", "3600")))
+    except ValueError:
+        return 3600.0
+
+
+def _max_tracked_sessions() -> int:
+    try:
+        return max(16, int(os.environ.get("AIM_MCP_MAX_SESSIONS", "1000")))
+    except ValueError:
+        return 1000
+
+
+def _prune_session_map(store: dict[str, Any], *, now: float | None = None) -> None:
+    ts_now = time.monotonic() if now is None else now
+    ttl = _session_ttl_sec()
+    expired = [
+        sid
+        for sid, entry in store.items()
+        if isinstance(entry, tuple) and len(entry) >= 3 and (ts_now - float(entry[2])) > ttl
+    ]
+    for sid in expired:
+        store.pop(sid, None)
+    cap = _max_tracked_sessions()
+    if len(store) > cap:
+        # Evict oldest sessions first
+        ordered = sorted(
+            store.items(),
+            key=lambda kv: float(kv[1][2]) if isinstance(kv[1], tuple) and len(kv[1]) >= 3 else 0.0,
+        )
+        for sid, _ in ordered[: len(store) - cap]:
+            store.pop(sid, None)
+
+
+def _bind_session_tenant(store: dict[str, Any], sid: str, email: str, is_ro: bool) -> None:
+    if not sid:
+        return
+    now = time.monotonic()
+    store[sid] = (email, is_ro, now)
+    _prune_session_map(store, now=now)
+
+
+def _lookup_session_tenant(store: dict[str, Any], sid: str) -> tuple[str | None, bool]:
+    if not sid:
+        return None, False
+    now = time.monotonic()
+    _prune_session_map(store, now=now)
+    entry = store.get(sid)
+    if entry is None:
+        return None, False
+    if isinstance(entry, tuple):
+        email = entry[0]
+        is_ro = bool(entry[1]) if len(entry) >= 2 else False
+        store[sid] = (email, is_ro, now)
+        return email, is_ro
+    return str(entry), False
 
 
 def _normalize_session_hex(raw_sid: str | None) -> str:
@@ -1668,7 +1934,7 @@ async def handle_sse(request):
                     norm_sid = _normalize_session_hex(m.group(1))
                     if norm_sid:
                         bound_sid_holder.append(norm_sid)
-                        _SSE_SESSION_TENANTS[norm_sid] = (email, is_ro)
+                        _bind_session_tenant(_SSE_SESSION_TENANTS, norm_sid, email, is_ro)
         await request._send(message)
 
     try:
@@ -1697,9 +1963,7 @@ class AsgiWrapper:
             qs = parse_qs((scope.get("query_string") or b"").decode("latin-1"))
             raw_sid = (qs.get("session_id") or [""])[0]
             norm_sid = _normalize_session_hex(raw_sid)
-            bound_entry = _SSE_SESSION_TENANTS.get(norm_sid) if norm_sid else None
-            bound_email = bound_entry[0] if isinstance(bound_entry, tuple) else bound_entry
-            bound_ro = bool(bound_entry[1]) if isinstance(bound_entry, tuple) else False
+            bound_email, bound_ro = _lookup_session_tenant(_SSE_SESSION_TENANTS, norm_sid)
 
             if "authorization" in headers:
                 token = _extract_bearer_token(headers["authorization"])
@@ -1750,7 +2014,7 @@ class AsgiWrapper:
         await self.app(scope, receive, send)
 
 
-_MCP_HTTP_SESSION_TENANTS: dict[str, tuple[str, bool]] = {}
+_MCP_HTTP_SESSION_TENANTS: dict[str, tuple[str, bool, float]] = {}
 _ACTIVE_STREAMABLE_MANAGER: list[StreamableHTTPSessionManager] = []
 
 
@@ -1801,8 +2065,7 @@ class StreamableHttpAuthDispatcher:
 
                 mcp_sid = (headers.get("mcp-session-id") or "").strip()
                 if mcp_sid:
-                    bound_entry = _MCP_HTTP_SESSION_TENANTS.get(mcp_sid)
-                    bound = bound_entry[0] if isinstance(bound_entry, tuple) else bound_entry
+                    bound, _bound_ro = _lookup_session_tenant(_MCP_HTTP_SESSION_TENANTS, mcp_sid)
                     if bound and bound != email:
                         resp = JSONResponse(
                             {"error": "Forbidden. MCP session belongs to a different tenant."},
@@ -1834,7 +2097,7 @@ class StreamableHttpAuthDispatcher:
                                     if method == "DELETE":
                                         _MCP_HTTP_SESSION_TENANTS.pop(new_sid, None)
                                     else:
-                                        _MCP_HTTP_SESSION_TENANTS[new_sid] = (email, is_ro)
+                                        _bind_session_tenant(_MCP_HTTP_SESSION_TENANTS, new_sid, email, is_ro)
                     await send(message)
 
                 try:
@@ -1880,5 +2143,6 @@ _base_starlette = Starlette(
 starlette_app = StreamableHttpAuthDispatcher(_base_starlette)
 
 if __name__ == "__main__":
+    host = (os.environ.get("AIM_MCP_HOST") or "127.0.0.1").strip() or "127.0.0.1"
     port = int(os.environ.get("AIM_MCP_PORT", "8001"))
-    uvicorn.run(starlette_app, host="0.0.0.0", port=port)
+    uvicorn.run(starlette_app, host=host, port=port)

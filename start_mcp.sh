@@ -22,6 +22,25 @@ for ENV_FILE in "${ENV_CANDIDATES[@]}"; do
 done
 
 PORT="${AIM_MCP_PORT:-8001}"
+HOST="${AIM_MCP_HOST:-127.0.0.1}"
+
+# Issue #801 (S16-11 / P1-22): Resolve & validate virtualenv (.venv first, then venv)
+# BEFORE stopping any running server on $PORT so a missing venv never kills live :8001.
+PY_BIN=""
+UVICORN_BIN=""
+if [ -x "$DIR/.venv/bin/uvicorn" ] && { [ -x "$DIR/.venv/bin/python3" ] || [ -x "$DIR/.venv/bin/python" ]; }; then
+  UVICORN_BIN="$DIR/.venv/bin/uvicorn"
+  PY_BIN=$([ -x "$DIR/.venv/bin/python3" ] && echo "$DIR/.venv/bin/python3" || echo "$DIR/.venv/bin/python")
+elif [ -x "$DIR/venv/bin/uvicorn" ] && { [ -x "$DIR/venv/bin/python3" ] || [ -x "$DIR/venv/bin/python" ]; }; then
+  UVICORN_BIN="$DIR/venv/bin/uvicorn"
+  PY_BIN=$([ -x "$DIR/venv/bin/python3" ] && echo "$DIR/venv/bin/python3" || echo "$DIR/venv/bin/python")
+fi
+
+if [ -z "$PY_BIN" ] || [ -z "$UVICORN_BIN" ]; then
+  echo "ERROR: No valid Python virtualenv (.venv or venv) with uvicorn found in $DIR; aborting without killing port $PORT." >&2
+  exit 1
+fi
+VENV_DIR="$(dirname "$(dirname "$UVICORN_BIN")")"
 
 PID=$(lsof -tiTCP:"$PORT" -sTCP:LISTEN || true)
 if [ -n "$PID" ]; then
@@ -39,11 +58,11 @@ if [ -n "$PID" ]; then
   fi
 fi
 
-echo "Starting Multi-Tenant MCP Server on port $PORT..."
+echo "Starting Multi-Tenant MCP Server on ${HOST}:${PORT} using ${VENV_DIR}..."
 if [ "${1:-}" = "--daemon" ]; then
-  nohup "$DIR/venv/bin/python3" "$DIR/venv/bin/uvicorn" server:starlette_app --host 0.0.0.0 --port "$PORT" > "$DIR/mcp_server.log" 2>&1 &
-  echo "MCP Server is running in the background on port $PORT. Check mcp_server.log for output."
+  nohup "$PY_BIN" "$UVICORN_BIN" server:starlette_app --host "$HOST" --port "$PORT" > "$DIR/mcp_server.log" 2>&1 &
+  echo "MCP Server is running in the background on ${HOST}:${PORT}. Check mcp_server.log for output."
 else
   # Run in foreground via exec so tmux-resurrect (~python3) restores it cleanly on reboot
-  exec "$DIR/venv/bin/python3" "$DIR/venv/bin/uvicorn" server:starlette_app --host 0.0.0.0 --port "$PORT"
+  exec "$PY_BIN" "$UVICORN_BIN" server:starlette_app --host "$HOST" --port "$PORT"
 fi
